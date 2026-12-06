@@ -905,6 +905,82 @@ pub fn tool_detail(name: &str, input: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        "apply_patch" => {
+            let path = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let n = input
+                .get("patch")
+                .and_then(|v| v.as_str())
+                .map_or(0, |p| p.lines().filter(|l| l.starts_with("@@")).count());
+            format!("{path}  ({n} hunk{})", if n == 1 { "" } else { "s" })
+        }
+        "ast_search" => {
+            let pat = input.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+            let path = input.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            format!("{}  in  {path}", preview(pat, 50))
+        }
+        "ast_replace" => {
+            let path = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let pat = input.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+            let rw = input.get("rewrite").and_then(|v| v.as_str()).unwrap_or("");
+            format!("{path}  {} → {}", preview(pat, 30), preview(rw, 30))
+        }
+        "git" => {
+            let parts: Vec<&str> = ["operation", "rev", "path"]
+                .iter()
+                .filter_map(|k| input.get(*k).and_then(|v| v.as_str()))
+                .collect();
+            parts.join(" ")
+        }
+        "lsp" => {
+            let op = input
+                .get("operation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let path = input.get("path").and_then(|v| v.as_str());
+            let line = input.get("line").and_then(|v| v.as_u64());
+            let what = input
+                .get("symbol")
+                .or_else(|| input.get("query"))
+                .and_then(|v| v.as_str());
+            let mut s = op.to_string();
+            if let Some(w) = what {
+                s.push_str(&format!(" {w}"));
+            }
+            match (path, line) {
+                (Some(p), Some(l)) => s.push_str(&format!("  {p}:{l}")),
+                (Some(p), None) => s.push_str(&format!("  {p}")),
+                _ => {}
+            }
+            s
+        }
+        "sql_query" => {
+            let path = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            match input.get("query").and_then(|v| v.as_str()) {
+                Some(q) => format!("{path}  {}", preview(q, 60)),
+                None => format!("{path}  (schema)"),
+            }
+        }
+        "test_runner" => {
+            let mut parts: Vec<String> = Vec::new();
+            for k in ["runner", "path"] {
+                if let Some(v) = input.get(k).and_then(|v| v.as_str()) {
+                    parts.push(v.to_string());
+                }
+            }
+            if let Some(f) = input.get("filter").and_then(|v| v.as_str()) {
+                parts.push(format!("filter {}", preview(f, 40)));
+            }
+            if parts.is_empty() {
+                "all tests".to_string()
+            } else {
+                parts.join("  ")
+            }
+        }
+        "screenshot" => input
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         "remember" => input
             .get("note")
             .and_then(|v| v.as_str())
@@ -1091,8 +1167,11 @@ pub fn render_tool_done(name: &str, output: &str, success: bool, theme: &Theme) 
         return;
     }
     match name {
-        "write" | "edit" | "multi_edit" | "notebook_edit" => render_diff(output, theme),
-        "bash" | "read" | "grep" | "glob" | "web_search" => render_text_output(output),
+        "write" | "edit" | "multi_edit" | "notebook_edit" | "apply_patch" | "ast_replace" => {
+            render_diff(output, theme)
+        }
+        "bash" | "read" | "grep" | "glob" | "web_search" | "git" | "lsp" | "ast_search"
+        | "sql_query" | "test_runner" | "screenshot" => render_text_output(output),
         n if n.starts_with("mcp__") => render_text_output(output),
         _ => {}
     }
@@ -1688,6 +1767,27 @@ mod tests {
             tool_detail("spawn_agent", &parallel),
             "[2 in parallel]  explore, review"
         );
+        let patch =
+            serde_json::json!({"path": "a.rs", "patch": "@@ -1 +1 @@\n-a\n+b\n@@\n-c\n+d\n"});
+        assert_eq!(tool_detail("apply_patch", &patch), "a.rs  (2 hunks)");
+        let lsp = serde_json::json!({"operation": "definition", "path": "a.rs", "line": 4, "symbol": "foo"});
+        assert_eq!(tool_detail("lsp", &lsp), "definition foo  a.rs:4");
+        let git = serde_json::json!({"operation": "log", "path": "src"});
+        assert_eq!(tool_detail("git", &git), "log src");
+        assert_eq!(
+            tool_detail("test_runner", &serde_json::json!({})),
+            "all tests"
+        );
+        assert_eq!(
+            tool_detail("test_runner", &serde_json::json!({"filter": "parser"})),
+            "filter parser"
+        );
+        assert_eq!(
+            tool_detail("sql_query", &serde_json::json!({"path": "app.db"})),
+            "app.db  (schema)"
+        );
+        let ast = serde_json::json!({"path": "a.rs", "pattern": "$X.unwrap()", "rewrite": "$X?"});
+        assert_eq!(tool_detail("ast_replace", &ast), "a.rs  $X.unwrap() → $X?");
     }
 
     #[test]

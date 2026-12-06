@@ -34,3 +34,21 @@ percent-encoding = "2"
 similar = "2"
 libc = "0.2"
 pdf-extract = "0.12"
+ast-grep-core = "0.51"
+ast-grep-language = { version = "0.51", default-features = false, features = [
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-java",
+    "tree-sitter-javascript",
+    "tree-sitter-json",
+    "tree-sitter-kotlin",
+    "tree-sitter-python",
+    "tree-sitter-ruby",
+    "tree-sitter-rust",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }

@@ -226,9 +226,20 @@ pub(crate) async fn build_agent(
     )));
     if let Some(policy) = sandbox {
         tools.register(Box::new(
-            io_runtime::tools::BashTool::new().with_sandbox(policy),
+            io_runtime::tools::BashTool::new().with_sandbox(policy.clone()),
+        ));
+        tools.register(Box::new(
+            io_runtime::tools::TestRunnerTool::new().with_sandbox(policy),
         ));
     }
+    // Language servers and git run in the project root, wherever io was
+    // started from.
+    tools.register(Box::new(io_runtime::tools::LspTool::new(Some(
+        project_root.clone(),
+    ))));
+    tools.register(Box::new(io_runtime::tools::GitTool::new(Some(
+        project_root.clone(),
+    ))));
     let mcp = mcp_cmd::manager();
     for tool in mcp.tools() {
         tools.register(tool);

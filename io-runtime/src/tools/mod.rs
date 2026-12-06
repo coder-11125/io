@@ -3,35 +3,49 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+pub mod apply_patch;
+pub mod ast;
 pub mod bash;
 pub mod edit;
 pub mod fetch;
 pub mod file_state;
+pub mod git;
 pub mod glob;
 pub mod grep;
 pub mod html;
+pub mod lsp;
 pub mod multi_edit;
 pub mod notebook;
 pub mod plan;
 pub mod read;
 pub mod remember;
+pub mod screenshot;
 pub mod spawn;
+pub mod sql_query;
+pub mod test_runner;
 pub mod todo;
 pub mod web_search;
 pub mod write;
 
+pub use apply_patch::ApplyPatchTool;
+pub use ast::{AstReplaceTool, AstSearchTool};
 pub use bash::BashTool;
 pub use edit::EditTool;
 pub use fetch::FetchTool;
 pub use file_state::FileTracker;
+pub use git::GitTool;
 pub use glob::GlobTool;
 pub use grep::GrepTool;
+pub use lsp::LspTool;
 pub use multi_edit::MultiEditTool;
 pub use notebook::NotebookEditTool;
 pub use plan::ExitPlanModeTool;
 pub use read::ReadTool;
 pub use remember::RememberTool;
+pub use screenshot::ScreenshotTool;
 pub use spawn::SpawnAgentTool;
+pub use sql_query::SqlQueryTool;
+pub use test_runner::TestRunnerTool;
 pub use todo::TodoWriteTool;
 pub use web_search::WebSearchTool;
 pub use write::WriteTool;
@@ -267,6 +281,14 @@ const BUILTIN_TOOLS: &[&str] = &[
     "web_search",
     "todo_write",
     "exit_plan_mode",
+    "apply_patch",
+    "ast_search",
+    "ast_replace",
+    "git",
+    "lsp",
+    "sql_query",
+    "test_runner",
+    "screenshot",
 ];
 
 /// Construct a built-in tool by name — the single source of truth for the
@@ -286,6 +308,14 @@ fn tool_by_name(name: &str, tracker: &Arc<FileTracker>) -> Option<Box<dyn Tool>>
         "web_search" => Some(Box::new(WebSearchTool::new())),
         "todo_write" => Some(Box::new(TodoWriteTool)),
         "exit_plan_mode" => Some(Box::new(ExitPlanModeTool)),
+        "apply_patch" => Some(Box::new(ApplyPatchTool::new(tracker.clone()))),
+        "ast_search" => Some(Box::new(AstSearchTool)),
+        "ast_replace" => Some(Box::new(AstReplaceTool::new(tracker.clone()))),
+        "git" => Some(Box::new(GitTool::default())),
+        "lsp" => Some(Box::new(LspTool::default())),
+        "sql_query" => Some(Box::new(SqlQueryTool)),
+        "test_runner" => Some(Box::new(TestRunnerTool::new())),
+        "screenshot" => Some(Box::new(ScreenshotTool)),
         _ => None,
     }
 }

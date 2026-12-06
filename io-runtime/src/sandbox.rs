@@ -57,7 +57,39 @@ impl InteractionMode {
 /// Tools that create or change files. Plan mode denies them, accept-edits
 /// mode approves them, and they share the sensitive-path, project-root and
 /// per-path session-approval rules.
-pub const FILE_WRITE_TOOLS: &[&str] = &["write", "edit", "multi_edit", "notebook_edit"];
+pub const FILE_WRITE_TOOLS: &[&str] = &[
+    "write",
+    "edit",
+    "multi_edit",
+    "notebook_edit",
+    "apply_patch",
+    "ast_replace",
+];
+
+/// Tools that read files under a `path`. `Read(...)` permission rules cover
+/// them, and outside `allow` mode the path must be inside the project.
+pub const READ_PATH_TOOLS: &[&str] = &[
+    "read",
+    "glob",
+    "grep",
+    "ast_search",
+    "git",
+    "lsp",
+    "sql_query",
+];
+
+/// A `test_runner` call as the `bash` call it amounts to: the exact command
+/// it would run and where. Bash rules, `denied_commands`, session approvals
+/// and plan mode then judge it like that command. `None` when no command
+/// can be built (the tool would only report an error).
+pub fn test_runner_as_bash(input: &serde_json::Value) -> Option<serde_json::Value> {
+    let base = std::env::current_dir().ok()?;
+    let plan = crate::tools::test_runner::command_for(input, &base).ok()?;
+    Some(serde_json::json!({
+        "command": plan.command,
+        "workdir": plan.workdir.to_string_lossy(),
+    }))
+}
 
 pub fn is_file_write_tool(name: &str) -> bool {
     FILE_WRITE_TOOLS.contains(&name)
@@ -105,7 +137,7 @@ pub fn spawn_agent_ids(input: &serde_json::Value) -> Vec<String> {
 
 /// Tools that reach the network. They share the `allow_network_fetch` knob.
 fn is_network_tool(name: &str) -> bool {
-    matches!(name, "fetch" | "web_search")
+    matches!(name, "fetch" | "web_search" | "screenshot")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +156,18 @@ pub struct PermissionRule {
 
 /// Tools that never modify state — safe to run without prompting.
 /// (`todo_write` only edits the model's own task list.)
-const READ_ONLY_TOOLS: &[&str] = &["read", "glob", "grep", "todo_write"];
+/// (`lsp` may have the language server build the project, like the read-only
+/// `cargo check` the command analyzer also lets through.)
+const READ_ONLY_TOOLS: &[&str] = &[
+    "read",
+    "glob",
+    "grep",
+    "todo_write",
+    "ast_search",
+    "git",
+    "lsp",
+    "sql_query",
+];
 
 /// Network-capable commands that always require a prompt in prompt mode,
 /// even if they appear in the allowlist.
@@ -334,6 +377,15 @@ impl PermissionChecker {
     /// matched against the command lists and session-approved command patterns,
     /// and everything else returns `Prompt` so the caller can ask the user.
     pub fn decide_tool(&self, tool_name: &str, input: &serde_json::Value) -> PermissionLevel {
+        // Running the tests is running a shell command; judge that command.
+        if tool_name == "test_runner" {
+            return match test_runner_as_bash(input) {
+                Some(bash) => self.decide_tool("bash", &bash),
+                // Nothing would run.
+                None if self.mode == PermissionLevel::Deny => PermissionLevel::Deny,
+                None => PermissionLevel::Allow,
+            };
+        }
         if self.interaction_mode() == InteractionMode::Plan {
             if let Some(decision) = self.plan_mode_decision(tool_name, input) {
                 return decision;
@@ -364,7 +416,7 @@ impl PermissionChecker {
                     }
                 }
                 // File operations outside the project root are denied.
-                if is_file_write_tool(tool_name) || matches!(tool_name, "read" | "glob" | "grep") {
+                if is_file_write_tool(tool_name) || READ_PATH_TOOLS.contains(&tool_name) {
                     if let Some(p) = input.get("path").and_then(|v| v.as_str()) {
                         if !self.is_in_project(p) {
                             return PermissionLevel::Deny;
@@ -2223,6 +2275,141 @@ mod tests {
         assert_eq!(
             c.decide_tool("read", &serde_json::json!({"path": "/usr/share/x"})),
             PermissionLevel::Deny
+        );
+    }
+
+    // ── the code tools ─────────────────────────────────────────────────────
+
+    /// The temp dir with symlinks resolved (/var is /private/var on macOS),
+    /// as the checker stores the project root.
+    fn tmp() -> std::path::PathBuf {
+        std::fs::canonicalize(std::env::temp_dir()).unwrap()
+    }
+
+    #[test]
+    fn code_reading_tools_run_without_asking_even_in_plan_mode() {
+        let c = PermissionChecker::new("prompt").with_project_root(tmp());
+        let inside = tmp().join("x.rs");
+        let inside = inside.to_str().unwrap();
+        for (tool, input) in [
+            ("git", serde_json::json!({"operation": "log"})),
+            (
+                "lsp",
+                serde_json::json!({"operation": "hover", "path": inside}),
+            ),
+            (
+                "ast_search",
+                serde_json::json!({"pattern": "$X", "path": inside}),
+            ),
+            ("sql_query", serde_json::json!({"path": inside})),
+        ] {
+            assert_eq!(
+                c.decide_tool(tool, &input),
+                PermissionLevel::Allow,
+                "{tool}"
+            );
+            c.set_interaction_mode(InteractionMode::Plan);
+            assert_eq!(
+                c.decide_tool(tool, &input),
+                PermissionLevel::Allow,
+                "{tool} in plan mode"
+            );
+            c.set_interaction_mode(InteractionMode::Default);
+        }
+        // Still confined to the project.
+        assert_eq!(
+            c.decide_tool(
+                "sql_query",
+                &serde_json::json!({"path": "/var/db/other.db"})
+            ),
+            PermissionLevel::Deny
+        );
+        // And covered by Read(...) rules.
+        let ruled = with_rules("allow", &[], &[], &["Read(*.db)"]);
+        assert_eq!(
+            ruled.decide_tool(
+                "sql_query",
+                &serde_json::json!({"path": "/proj/data/app.db"})
+            ),
+            PermissionLevel::Deny
+        );
+    }
+
+    #[test]
+    fn patch_and_structural_rewrites_are_file_writes() {
+        let c = PermissionChecker::new("agent").with_project_root(tmp());
+        let p = tmp().join("x.rs");
+        for tool in ["apply_patch", "ast_replace"] {
+            let input = serde_json::json!({"path": p.to_str().unwrap()});
+            assert_eq!(
+                c.decide_tool(tool, &input),
+                PermissionLevel::Prompt,
+                "{tool}"
+            );
+            c.set_interaction_mode(InteractionMode::AcceptEdits);
+            assert_eq!(
+                c.decide_tool(tool, &input),
+                PermissionLevel::Allow,
+                "{tool}"
+            );
+            c.set_interaction_mode(InteractionMode::Plan);
+            assert_eq!(c.decide_tool(tool, &input), PermissionLevel::Deny, "{tool}");
+            c.set_interaction_mode(InteractionMode::Default);
+            let ssh = serde_json::json!({"path": "/home/u/.ssh/config"});
+            assert_eq!(c.decide_tool(tool, &ssh), PermissionLevel::Deny, "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_test_run_is_judged_as_the_command_it_runs() {
+        let dir = tmp().join(format!("io_tr_perm_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "").unwrap();
+        let input = serde_json::json!({"path": dir.to_str().unwrap()});
+        let bash = test_runner_as_bash(&input).unwrap();
+        assert_eq!(bash["command"], "cargo test -q --color never");
+
+        // `cargo test` is a safe command: it runs in prompt and plan mode.
+        let c = PermissionChecker::new("prompt").with_project_root(tmp());
+        assert_eq!(c.decide_tool("test_runner", &input), PermissionLevel::Allow);
+        c.set_interaction_mode(InteractionMode::Plan);
+        assert_eq!(c.decide_tool("test_runner", &input), PermissionLevel::Allow);
+
+        // denied_commands and Bash rules apply to it.
+        let mut denied = PermissionChecker::new("agent").with_project_root(tmp());
+        denied.add_deny("cargo".to_string());
+        assert_eq!(
+            denied.decide_tool("test_runner", &input),
+            PermissionLevel::Deny
+        );
+        let ruled = with_rules("allow", &[], &["Bash(cargo test:*)"], &[]);
+        assert_eq!(
+            ruled.decide_tool("test_runner", &input),
+            PermissionLevel::Prompt
+        );
+
+        // Outside the project it is refused, like bash in another workdir.
+        let outside =
+            PermissionChecker::new("agent").with_project_root(std::path::PathBuf::from("/proj"));
+        assert_eq!(
+            outside.decide_tool("test_runner", &input),
+            PermissionLevel::Deny
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn screenshots_follow_the_network_rules() {
+        let input = serde_json::json!({"url": "http://localhost:3000"});
+        let strict = PermissionChecker::new("agent");
+        assert_eq!(
+            strict.decide_tool("screenshot", &input),
+            PermissionLevel::Prompt
+        );
+        let lenient = PermissionChecker::new("agent").with_network_fetch(true);
+        assert_eq!(
+            lenient.decide_tool("screenshot", &input),
+            PermissionLevel::Allow
         );
     }
 }

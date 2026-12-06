@@ -931,6 +931,7 @@ impl Agent {
                 if in_plan_mode
                     && (is_file_write_tool(name)
                         || name == "bash"
+                        || name == "test_runner"
                         || name.starts_with("mcp__")) =>
             {
                 Err(format!(
@@ -1011,6 +1012,16 @@ impl Agent {
                         }
                         Ok(())
                     }
+                    // "Always" for a test run approves that exact command,
+                    // as it would for bash (that is how it is checked).
+                    PermissionReply::AllowSession if name == "test_runner" => {
+                        if let Some(cmd) = crate::sandbox::test_runner_as_bash(input)
+                            .and_then(|b| b["command"].as_str().map(str::to_string))
+                        {
+                            self.permissions.allow_for_session("bash", Some(&cmd));
+                        }
+                        Ok(())
+                    }
                     PermissionReply::AllowSession => {
                         let command = if name == "bash" {
                             input.get("command").and_then(|v| v.as_str())
@@ -1047,12 +1058,9 @@ impl Agent {
                         data: i.data,
                     }));
                 let mut output = run.output;
-                if run.success
-                    && matches!(
-                        g.name.as_str(),
-                        "read" | "write" | "edit" | "multi_edit" | "notebook_edit"
-                    )
-                {
+                // A file read or changed under a directory with its own
+                // memory file brings that file's instructions along.
+                if run.success && (g.name == "read" || is_file_write_tool(&g.name)) {
                     output.push_str(&self.nested_memory_for(&g.input));
                 }
                 // post_tool_use feedback (formatter/linter output, etc.) is

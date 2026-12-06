@@ -15,9 +15,19 @@ use std::sync::{
 /// Most sub-agents one `spawn_agent` call may run at once.
 pub const MAX_PARALLEL: usize = 4;
 
-/// Tools that change things. A sub-agent with any of them runs alone: two
-/// of them working on the same tree at once could undo each other's edits.
-const MUTATING_TOOLS: &[&str] = &["write", "edit", "multi_edit", "notebook_edit", "bash"];
+/// Tools that change things or run project code. A sub-agent with any of
+/// them runs alone: two of them working on the same tree at once could undo
+/// each other's edits (or fight over a build directory).
+const MUTATING_TOOLS: &[&str] = &[
+    "write",
+    "edit",
+    "multi_edit",
+    "notebook_edit",
+    "apply_patch",
+    "ast_replace",
+    "bash",
+    "test_runner",
+];
 
 /// A tool that lets a full agent delegate a scoped task to a sub-agent.
 ///
@@ -228,6 +238,11 @@ impl SpawnAgentTool {
             if tools.get("bash").is_some() {
                 tools.register(Box::new(
                     crate::tools::BashTool::new().with_sandbox(policy.clone()),
+                ));
+            }
+            if tools.get("test_runner").is_some() {
+                tools.register(Box::new(
+                    crate::tools::TestRunnerTool::new().with_sandbox(policy.clone()),
                 ));
             }
         }

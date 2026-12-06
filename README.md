@@ -20,7 +20,9 @@
 ## Features
 
 - **Multi-provider** — 13 LLM providers supported (Anthropic, OpenAI, Gemini, Groq, DeepSeek, Mistral, Ollama, Azure, Bedrock, OpenRouter, xAI, OpenCode Go, OpenCode Zen)
-- **14 built-in tools** — `read`, `write`, `edit`, `multi_edit`, `notebook_edit`, `bash`, `glob`, `grep`, `fetch`, `web_search`, `todo_write`, `exit_plan_mode`, `spawn_agent`, `remember` for full codebase interaction
+- **22 built-in tools** — `read`, `write`, `edit`, `multi_edit`, `notebook_edit`, `apply_patch`, `bash`, `glob`, `grep`, `ast_search`, `ast_replace`, `lsp`, `git`, `test_runner`, `sql_query`, `screenshot`, `fetch`, `web_search`, `todo_write`, `exit_plan_mode`, `spawn_agent`, `remember` for full codebase interaction
+- **Code intelligence** — `lsp` asks the project's language server (rust-analyzer, pyright, typescript-language-server, gopls, clangd, …) for definitions, references, hover types, outlines and diagnostics; `ast_search` / `ast_replace` find and rewrite code by syntax tree (`$X.unwrap()`), built in for 15 languages
+- **Checking work** — `test_runner` runs cargo / go / pytest / npm-style tests and reports counts and each failure; `screenshot` renders a page in headless Chrome so the model can see UI changes; `git` and `sql_query` read history and SQLite databases without a shell
 - **Task list** — the model plans multi-step work with `todo_write`; the checklist renders live in the scrollback
 - **Plan mode** — Shift+Tab cycles *default → accept edits → plan*. Plan mode is read-only; the model researches, then proposes a plan with `exit_plan_mode` for you to approve
 - **Safe editing** — files must be read before they are edited, and edits are refused if the file changed on disk since the read (by you, a formatter, another process)
@@ -703,7 +705,8 @@ io/
 │   ├── tests/
 │   │   ├── agent_loop.rs        # integration tests against a scripted mock provider
 │   │   ├── mcp.rs               # MCP integration tests against a Python mock server
-│   │   └── fixtures/            # mock_mcp_server.py
+│   │   ├── lsp.rs               # lsp tool tests against a Python mock language server
+│   │   └── fixtures/            # mock_mcp_server.py, mock_lsp_server.py
 │   └── src/
 │       ├── lib.rs               # Crate root — re-exports public API + load_project_context()
 │       ├── agent.rs             # Agent loop: LLM completion + tool execution (sync & streaming)
@@ -742,6 +745,13 @@ io/
 │       │   ├── web_search.rs    # Web search (DuckDuckGo / Brave / Tavily) with domain filters
 │       │   ├── todo.rs          # todo_write — the model's task list
 │       │   ├── plan.rs          # exit_plan_mode — present a plan for approval
+│       │   ├── apply_patch.rs   # apply_patch — unified-diff hunks to one file, matched by content
+│       │   ├── ast.rs           # ast_search / ast_replace — structural search and rewrite (ast-grep)
+│       │   ├── lsp.rs           # lsp — language server client, shared server pool
+│       │   ├── git.rs           # git — read-only history without a shell
+│       │   ├── test_runner.rs   # test_runner — detect, run, and summarise the tests
+│       │   ├── sql_query.rs     # sql_query — read-only SQLite queries
+│       │   ├── screenshot.rs    # screenshot — headless Chrome capture shown to the model
 │       │   ├── remember.rs      # remember — save a durable note to .io/MEMORY.md
 │       │   └── spawn.rs         # spawn_agent — delegate to sub-agents (up to 4 in parallel)
 │       │
@@ -816,10 +826,27 @@ Agent.run_turn() / run_turn_streaming()
 | **`web_search`** | Search the web; `allowed_domains` / `blocked_domains` filter results |
 | **`todo_write`** | Create and update the task list shown live in the TUI |
 | **`exit_plan_mode`** | Present a plan for approval while plan mode is active |
+| **`apply_patch`** | Apply unified-diff hunks to one file. Hunks are found by their content (line numbers may be off or missing); all apply or none do; `@@ -0,0 …` creates a file |
+| **`ast_search`** | Structural search: a code pattern with metavariables (`$X`, `$$$ARGS`) matched against the syntax tree of a file or directory |
+| **`ast_replace`** | Rewrite every match of a structural pattern in one file, reusing the metavariables (`$X.unwrap()` → `$X?`) |
+| **`lsp`** | Ask the language server: `diagnostics`, `definition`, `type_definition`, `implementation`, `references`, `hover`, `symbols`, `workspace_symbols` |
+| **`git`** | Read-only git without a shell: `status`, `diff`, `log`, `show`, `blame`, `branches` |
+| **`test_runner`** | Run the project's tests (detected runner, optional `filter`) and get pass/fail counts plus each failure's output |
+| **`sql_query`** | Read-only SQL against a local SQLite file; no query = the schema |
+| **`screenshot`** | Render a URL, `localhost:PORT` or HTML file in headless Chrome/Chromium and show the model the picture |
 | **`spawn_agent`** | Delegate a scoped task to a restricted sub-agent, or (`tasks`) up to four read-only ones in parallel |
 | **`remember`** | Save a short durable note to `.io/MEMORY.md` (or `~/.io/MEMORY.md`), loaded in later sessions |
 
 MCP servers contribute further tools named `mcp__<server>__<tool>`.
+
+### Code tools in detail
+
+- **`lsp`** starts the language server for the file's language on first use and keeps it running for the session (one per project and command, shared by sub-agents): `rust-analyzer`; `pyright-langserver`, `basedpyright-langserver`, `pylsp` or `jedi-language-server`; `typescript-language-server`; `gopls`; `clangd`; `ruby-lsp` or `solargraph` — whichever is installed. `IO_LSP_RUST`, `IO_LSP_PYTHON`, `IO_LSP_TYPESCRIPT`, `IO_LSP_GO`, `IO_LSP_C`, `IO_LSP_RUBY` name another command; `IO_LSP_TIMEOUT_MS` (default 30 s) bounds each query. Positions are a 1-based `line` plus the `symbol` text on it. While the server indexes, empty answers are retried; diagnostics are returned once they settle. Servers may build the project to analyse it (as `cargo check` does), so `lsp` is treated like a read-only build command: it runs without asking, also in plan mode.
+- **`ast_search` / `ast_replace`** use ast-grep's tree-sitter grammars for bash, C, C++, CSS, Go, HTML, Java, JavaScript, JSON, Kotlin, Python, Ruby, Rust, TSX/TypeScript and YAML. `$X` matches one node, `$$$ARGS` any number; comments and strings never match code. Search walks a directory (gitignore honoured); a rewrite is one file at a time.
+- **`apply_patch`** and **`ast_replace`** are file edits like `edit`: the file must have been read first, `/rewind` and `/undo` restore it, accept-edits mode approves them, plan mode refuses them.
+- **`test_runner`** detects the runner (`Cargo.toml` → `cargo test`, `go.mod` → `go test ./...`, `package.json` with a `test` script → npm, pnpm, yarn or bun by lockfile, pytest markers → pytest from `.venv` or PATH). The command is built from a template with the `filter` quoted, and permissions treat it exactly as that `bash` command: Bash rules, `denied_commands`, plan mode and the OS sandbox all apply, and "Always" approves that command. Timeout 10 minutes by default (`timeout`, up to 30).
+- **`git`** runs `git` with an argument list (no shell), refuses revisions or paths that look like options, and turns off external diff, textconv and fsmonitor, so it can only read. **`sql_query`** opens the database read-only, refuses statements SQLite doesn't report as read-only, `ATTACH` and a second statement, and stops after 10 s. Both are confined to the project and covered by `Read(...)` rules.
+- **`screenshot`** finds Chrome, Chromium, Edge or Brave (`IO_CHROME` overrides) and uses a throwaway profile. It may load localhost (that's the point), so it follows the network rules: it prompts unless `permissions.allow_network_fetch` is on in agent mode.
 
 All tools implement the `Tool` trait with a JSON input schema exposed to the LLM, allowing autonomous discovery and use of parameters.
 
@@ -833,7 +860,7 @@ cargo build
 cargo run -- "your prompt"
 cargo run --
 
-# Run tests (597 unit tests + 74 integration tests; the MCP tests need `python3`)
+# Run tests (635 unit tests + 79 integration tests; the MCP and LSP tests need `python3`)
 cargo test
 
 # Add a new provider

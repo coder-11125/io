@@ -193,7 +193,7 @@ impl RuleSet {
                 }
             }
             Kind::Read => {
-                matches!(tool, "read" | "glob" | "grep") && self.path_matches(rule, input)
+                crate::sandbox::READ_PATH_TOOLS.contains(&tool) && self.path_matches(rule, input)
             }
             Kind::Edit => {
                 crate::sandbox::is_file_write_tool(tool) && self.path_matches(rule, input)

@@ -241,16 +241,34 @@ impl BashTool {
         let _ = err_h.await;
         let mut out = String::from_utf8_lossy(&out_buf.lock().await).to_string();
         let mut err = String::from_utf8_lossy(&err_buf.lock().await).to_string();
-        if out.len() > MAX_OUTPUT_BYTES {
-            out.truncate(MAX_OUTPUT_BYTES);
-        }
-        if err.len() > MAX_OUTPUT_BYTES {
-            err.truncate(MAX_OUTPUT_BYTES);
-        }
+        keep_ends(&mut out, MAX_OUTPUT_BYTES);
+        keep_ends(&mut err, MAX_OUTPUT_BYTES);
         CommandOutput {
             stdout: out,
             stderr: err,
             ..outcome
+        }
+    }
+
+    /// Run `command` in the foreground the way `run` does (sandbox, limits,
+    /// timeout and cancellation) and hand back the raw result, for tools
+    /// built on top of the shell such as `test_runner`.
+    pub(crate) async fn run_captured(
+        &self,
+        command: &str,
+        workdir: &str,
+        timeout_ms: u64,
+    ) -> CapturedRun {
+        let out = self
+            .run_foreground(&Self::shell(), command, workdir, Some(timeout_ms))
+            .await;
+        CapturedRun {
+            stdout: out.stdout,
+            stderr: out.stderr,
+            exit_code: out.exit_code,
+            success: out.status,
+            timed_out: out.timed_out,
+            cancelled: out.cancelled,
         }
     }
 
@@ -346,8 +364,7 @@ impl BashTool {
         }
         text.push_str(&format!("status: {}", st.label()));
         if text.len() > MAX_OUTPUT_BYTES {
-            text.truncate(MAX_OUTPUT_BYTES);
-            text.push_str("\n[output truncated]");
+            keep_ends(&mut text, MAX_OUTPUT_BYTES);
         }
         text
     }
@@ -521,6 +538,39 @@ impl Tool for BashTool {
     }
 }
 
+/// Cut `text` to about `max` bytes, keeping its start and (most of) its end
+/// — build and test summaries come last — at character boundaries.
+pub(crate) fn keep_ends(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut head = max * 3 / 10;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - (max - head);
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let omitted = tail - head;
+    *text = format!(
+        "{}\n[… {omitted} bytes of output omitted …]\n{}",
+        &text[..head],
+        &text[tail..]
+    );
+}
+
+/// The result of [`BashTool::run_captured`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CapturedRun {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub success: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+}
+
 struct CommandOutput {
     stdout: String,
     stderr: String,
@@ -569,8 +619,7 @@ impl CommandOutput {
             text.push_str(&self.stderr);
         }
         if text.len() > MAX_OUTPUT_BYTES {
-            text.truncate(MAX_OUTPUT_BYTES);
-            text.push_str("\n[output truncated]");
+            keep_ends(&mut text, MAX_OUTPUT_BYTES);
         }
         if let Some(id) = &self.backgrounded {
             if !text.is_empty() {

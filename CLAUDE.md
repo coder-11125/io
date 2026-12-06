@@ -8,7 +8,7 @@ This document provides comprehensive guidance for AI agents and developers worki
 
 ### Key Features
 - Multi-provider support (13 providers: Anthropic, OpenAI, Gemini, Groq, Ollama, Azure, Bedrock, Mistral, DeepSeek, OpenRouter, xAI, OpenCode Go, OpenCode Zen)
-- 14 built-in tools: read (text, images, PDFs, notebooks), write, edit, multi_edit, notebook_edit, bash, glob, grep, fetch (HTTP GET → readable text, optional extraction prompt), web_search, todo_write (task list), exit_plan_mode, spawn_agent (sub-agent delegation, up to four read-only ones in parallel), remember (durable notes in `.io/MEMORY.md`)
+- 22 built-in tools: read (text, images, PDFs, notebooks), write, edit, multi_edit, notebook_edit, apply_patch (unified diff, one file), bash, glob, grep, ast_search / ast_replace (structural search and rewrite, ast-grep), lsp (language-server client), git (read-only, no shell), test_runner (detected runner, summarised results), sql_query (read-only SQLite), screenshot (headless Chrome), fetch (HTTP GET → readable text, optional extraction prompt), web_search, todo_write (task list), exit_plan_mode, spawn_agent (sub-agent delegation, up to four read-only ones in parallel), remember (durable notes in `.io/MEMORY.md`)
 - Working modes cycled with Shift+Tab: default → accept edits → plan (read-only research, then a plan to approve)
 - Edit safety: files must be read before they are modified, and edits are refused if the file changed on disk since
 - Vision input (`read` on images, `@image.png`, Ctrl+V clipboard paste) and extended thinking (`/think`, Alt+T, `think`/`ultrathink` keywords)
@@ -78,6 +78,8 @@ io/
 │   ├── tests/
 │   │   ├── agent_loop.rs      # Integration tests against a scripted mock provider
 │   │   ├── mcp.rs             # MCP integration tests against tests/fixtures/mock_mcp_server.py (needs python3)
+│   │   ├── lsp.rs             # lsp tool tests against tests/fixtures/mock_lsp_server.py (needs python3);
+│   │   │                      #   #[ignore]d ones run real rust-analyzer / pyright
 │   │   └── fixtures/
 │   └── src/
 │       ├── lib.rs             # Public API re-exports + load_project_context()
@@ -129,6 +131,13 @@ io/
 │           ├── web_search.rs  # DuckDuckGo / Brave / Tavily search with domain filters
 │           ├── todo.rs        # todo_write
 │           ├── plan.rs        # exit_plan_mode
+│           ├── apply_patch.rs # apply_patch — unified-diff hunks to one file, matched by content
+│           ├── ast.rs         # ast_search / ast_replace — structural search + rewrite (ast-grep)
+│           ├── lsp.rs         # lsp — LSP client (Content-Length JSON-RPC), process-wide server pool
+│           ├── git.rs         # git — read-only status/diff/log/show/blame/branches, no shell
+│           ├── test_runner.rs # test_runner — runner detection, command template, output parsers
+│           ├── sql_query.rs   # sql_query — read-only SQLite (read-only open, query_only, 1 stmt)
+│           ├── screenshot.rs  # screenshot — headless Chrome/Chromium capture → image
 │           ├── remember.rs    # remember — durable notes in .io/MEMORY.md / ~/.io/MEMORY.md
 │           └── spawn.rs       # spawn_agent — delegate to sub-agents (`tasks`: up to 4 in parallel)
 └── io-agents/                 # Built-in agent definitions (library crate)
@@ -362,6 +371,54 @@ runs. They run with `join_all`; output is "N of M sub-agents finished." plus a
 section per agent, and is an error only if all failed. Permission-wise
 `sandbox::spawn_agent_ids` lists the ids: a session approval covers a parallel
 call only if every id is approved, and "Always" approves each id.
+
+**Code tools** (`tools/{apply_patch,ast,lsp,git,test_runner,sql_query,screenshot}.rs`,
+all in `BUILTIN_TOOLS`):
+- `apply_patch` and `ast_replace` are in `FILE_WRITE_TOOLS` and take one `path`
+  each, so read-before-edit, snapshots for `/rewind`, per-path approvals, the
+  sensitive-path/project-root guards, plan mode and accept-edits all apply
+  unchanged. `apply_patch` locates each hunk by its context and removed lines
+  (nearest to the header's line, exact then trailing-whitespace-insensitive,
+  keeping the file's own context text), never trusting line numbers; any
+  unmatched hunk fails the whole call. A second file's headers are refused.
+  `ast_replace` applies ast-grep `replace_all` edits back to front.
+- `READ_ONLY_TOOLS` gains `ast_search`, `git`, `lsp`, `sql_query`; they and
+  `read`/`glob`/`grep` form `sandbox::READ_PATH_TOOLS`, which `Read(...)` rules
+  and the project-root guard cover. `lsp` counts as read-only although servers
+  may build the project (proc macros, build scripts) — the same judgement as
+  `cargo check` being `Safe`.
+- `test_runner` is decided as the bash call it amounts to:
+  `sandbox::test_runner_as_bash` → `decide_tool("bash", {command, workdir})`, so
+  Bash rules, `denied_commands`, the workdir guard and plan mode's read-only
+  command test apply; "Always" records a bash approval of that exact command
+  (`Agent::resolve_permission`). It runs through `BashTool::run_captured`
+  (sandbox, ulimits, process-group kill, Esc); `build_agent` and
+  `SpawnAgentTool` register a sandboxed one when `sandbox.enabled`. Output is
+  parsed per runner (cargo `test result:` + `---- x stdout ----`, go
+  `--- FAIL:`, pytest summary + `FAILED`/`____ x ____`, jest/vitest/mocha);
+  unparsed failures show the last 60 lines. Bash output over 100 KB now keeps
+  its head and (mostly) its tail (`bash::keep_ends`, char-boundary safe — the
+  old `String::truncate` could panic mid-character).
+- `screenshot` is a network tool (`is_network_tool`: prompts unless
+  `allow_network_fetch` in agent mode). Chrome lingers after writing the PNG
+  (updater helpers), so it watches for the file to stop growing and then
+  kills the browser's process group.
+- `lsp`: one `Client` per (root, command) in a static pool; a reader task
+  routes responses by id, answers server requests (`workspace/configuration`
+  → nulls, everything else → null), stores `publishDiagnostics` with a
+  generation counter and tracks `$/progress` tokens; an `AliveGuard` marks the
+  client dead when the task ends (or its runtime is dropped, as between
+  `#[tokio::test]`s) so the pool restarts it. Documents are synced from disk on
+  every call (didOpen, then full-text didChange). Empty results while progress
+  is active, and ContentModified/Cancelled errors, are retried until
+  `IO_LSP_TIMEOUT_MS`. Diagnostics wait for a publish newer than the sync,
+  then for 1.5 s of quiet with no progress. Columns are UTF-16 on the wire,
+  characters in the tool's input/output. `build_agent` registers `LspTool` and
+  `GitTool` rooted at the project root.
+- Read-only sub-agents (explore, review, security, debug, general, test) get
+  `git`, `ast_search` and `lsp`; `spawn::MUTATING_TOOLS` adds `apply_patch`,
+  `ast_replace` and `test_runner` (those never run in parallel). The nested
+  memory hook fires after `read` or any `FILE_WRITE_TOOLS` call.
 
 **remember** (`tools/remember.rs`): registered in `build_agent` (not in
 `BUILTIN_TOOLS`, so sub-agents don't get it). Appends one cleaned bullet
@@ -814,7 +871,9 @@ pub trait Tool: Send + Sync {
 2. Implement the `Tool` trait
 3. Add to `tool_by_name()` and `BUILTIN_TOOLS` in `tools/mod.rs`
    (single source of truth for both `default_registry()` and the
-   sub-agent `filtered_registry()`). File tools take the shared
+   sub-agent `filtered_registry()`). A read-only tool with a `path` belongs in
+   `sandbox::READ_ONLY_TOOLS` and `READ_PATH_TOOLS`; give it a `tool_detail`
+   line and output rendering in `io-tui/src/render.rs`. File tools take the shared
    `Arc<FileTracker>` there. A tool that edits files must also be added to
    `sandbox::FILE_WRITE_TOOLS` (plan mode, accept-edits mode, sensitive-path /
    project-root guards, per-path session approval, `/rewind`, and the
@@ -1218,8 +1277,9 @@ Message history is built inline in `Agent::run_turn_inner`:
 
 ## Testing
 
-The project has 597 unit tests (481 in `io-runtime`, 89 in `io`, 20 in `io-tui`, 7 in
-`io-agents`) plus 74 integration tests (14 in `io-runtime/tests/mcp.rs`, described below, and 60 in
+The project has 635 unit tests (519 in `io-runtime`, 89 in `io`, 20 in `io-tui`, 7 in
+`io-agents`) plus 79 integration tests (14 in `io-runtime/tests/mcp.rs`, described below, 4 in
+`io-runtime/tests/lsp.rs` against a mock language server, and 61 in
 `io-runtime/tests/agent_loop.rs` — full agent-loop runs
 against a scripted mock provider, covering tool execution, permission
 prompting/denial, streaming events, usage tracking, session resumption,
@@ -1288,6 +1348,9 @@ Run with `cargo test`.
 | `compact.rs`, `types.rs` (pins) | turn selection with pins and keep-recent; pin toggling; old sessions load |
 | `tools/{spawn,remember}.rs`, `sandbox.rs` (spawn/remember) | `tasks` parsing and limits, parallel-safety rule; note cleaning, dedupe, scopes; every parallel id needs approval; plan mode refuses `remember` |
 | `io/src/session_cmd.rs` (tree/undo), `io/src/info_cmd.rs`, `io/src/config_cmd.rs` | fork tree layout and family, orphan roots, `undo_seed`; custom agents marked in `/agents`; `session.repo_map` key |
+| `tools/{apply_patch,ast,git,sql_query,test_runner,screenshot,lsp}.rs` | hunk parsing / content matching / whitespace tolerance / CRLF / creation / multi-file refusal; structural matches skip comments and strings, metavariable rewrites, language detection; git option-injection refusal and argument building (+ a real repo); SQL tables, write/ATTACH/second-statement refusal, schema; runner detection, quoting, cargo/go/pytest/jest/vitest parsers (+ a real cargo project); URL normalisation (+ real Chrome when present, not in CI); LSP framing, URIs, UTF-16 columns, result formatting |
+| `io-runtime/tests/lsp.rs` | definition/references/hover/symbols/workspace symbols, diagnostics following file changes, retry while indexing, missing server |
+| `sandbox.rs` (code tools) | read tools allowed in plan mode and confined to the project and `Read(...)` rules; patch/rewrite as file writes; test runs judged as their command (denied_commands, Bash ask rules, workdir guard); screenshot network knob |
 | `agent_loop.rs` (agents & context) | fork parent recorded, compaction keeping pinned + recent turns, undo restoring a file, parallel read-only sub-agents, refusal of a parallel mutating sub-agent |
 
 ### CI
@@ -1358,6 +1421,8 @@ sqlite3 ~/.local/share/io/sessions.db "SELECT * FROM sessions;"
 
 ### Runtime-Specific Dependencies
 - `pdf-extract` - PDF text extraction for the `read` tool
+- `ast-grep-core` + `ast-grep-language` (a chosen set of tree-sitter grammars, not the
+  default all-languages feature, to keep build time down) - `ast_search` / `ast_replace`
 
 ### CLI-Specific Dependencies
 - `termimad` - Terminal markdown rendering
@@ -1378,6 +1443,9 @@ Provider API keys (can also be stored in `~/.io/keys.toml`):
 - Ollama and Bedrock use local credentials — no API key required
 - `BRAVE_API_KEY` / `TAVILY_API_KEY` - optional `web_search` backends (DuckDuckGo needs none);
   `IO_SEARCH_BACKEND=duckduckgo|brave|tavily` forces one
+- `IO_LSP_RUST|PYTHON|TYPESCRIPT|GO|C|RUBY` - language-server command for `lsp`;
+  `IO_LSP_TIMEOUT_MS` - per-query timeout (default 30000)
+- `IO_CHROME` - browser executable for `screenshot`
 
 Debug logging:
 ```bash

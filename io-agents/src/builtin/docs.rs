@@ -43,7 +43,7 @@ pub fn config() -> AgentConfig {
             read AGENTS.md or CLAUDE.md at the project root for guidance.
         "}
         .to_string(),
-        tool_access: ToolAccess::only(&["read", "write", "edit", "glob", "grep"]),
+        tool_access: ToolAccess::only(&["read", "write", "edit", "glob", "grep", "git"]),
         suggested_model: None,
         single_shot: false,
         auto_allow_writes: true,

@@ -65,6 +65,23 @@ pub const TOOL_GUIDANCE: &str = indoc::indoc! {"
       and retry.
     - Prefer edit for one change to an existing file and multi_edit for several. Use write
       for new files or complete rewrites, and notebook_edit for .ipynb cells.
+    - apply_patch takes unified-diff hunks for one file; ast_replace rewrites every match of
+      a structural pattern in one file (try the pattern with ast_search first).
+
+    Understanding code:
+    - lsp asks the language server: definitions, references, hover types, file outlines,
+      workspace symbol search, and compiler diagnostics. Prefer it to grep for following a
+      symbol, and check diagnostics after editing.
+    - ast_search finds code by shape (`$X.unwrap()`, `fn $F($$$) -> Result<$T>`) where
+      grep would also hit comments, strings and formatting variants.
+    - git reads history without a shell: status, diff, log, show, blame, branches.
+    - sql_query reads a local SQLite database (schema when no query is given).
+
+    Checking your work:
+    - test_runner runs the project's tests and reports counts and each failure; use it
+      instead of bash for tests, with `filter` to rerun just the failing ones.
+    - screenshot renders a page (a local dev server or an HTML file) so you can look at UI
+      changes.
 
     Reading media:
     - read shows you images (png, jpg, gif, webp) directly and extracts text from PDFs; pass
@@ -123,6 +140,14 @@ mod tests {
             "web_search",
             "spawn_agent",
             "remember",
+            "apply_patch",
+            "ast_search",
+            "ast_replace",
+            "lsp",
+            "git",
+            "sql_query",
+            "test_runner",
+            "screenshot",
         ] {
             assert!(prompt.contains(tool), "guidance should mention {tool}");
         }

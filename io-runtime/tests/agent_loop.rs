@@ -2275,3 +2275,25 @@ async fn sub_agents_that_change_files_cannot_run_in_parallel() {
         });
     assert!(refused);
 }
+
+#[tokio::test]
+async fn a_patch_applied_by_the_agent_is_undone_by_rewind() {
+    let file = temp_path("io-test-patch", ".txt");
+    let path = file.to_str().unwrap().to_string();
+    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+    let provider = MockProvider::new(vec![
+        tool_response("read", serde_json::json!({"file_path": path})),
+        tool_response(
+            "apply_patch",
+            serde_json::json!({"path": path, "patch": "@@\n one\n-two\n+TWO\n three\n"}),
+        ),
+        text_response("patched"),
+    ]);
+    let agent = make_agent(provider, PermissionChecker::new("allow"));
+    agent.run_turn("fix line two").await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\nTWO\nthree\n");
+
+    let result = agent.rewind_to(0).await.unwrap();
+    assert_eq!(result.files_restored, vec![path]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\nthree\n");
+}
