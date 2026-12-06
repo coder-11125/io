@@ -15,7 +15,8 @@ This document provides comprehensive guidance for AI agents and developers worki
 - Built-in agent roles (`io-agents` crate): full agents (build, plan, debug, refactor) and restricted sub-agents (explore, review, test, security, docs, git, …), plus custom agents from `.io/agents/*.md` / `~/.io/agents/*.md`
 - Custom slash commands from `.io/commands/*.md` / `~/.io/commands/*.md`; `/compact N` + `/pin`; `/undo`; `/branches` + `io session tree`; an optional repo map (`session.repo_map`, `/repomap`)
 - Hooks (shell commands at eight lifecycle points) and an MCP client (stdio / streamable HTTP / SSE servers; their tools run as `mcp__<server>__<tool>`)
-- Layered `settings.json` with allow/ask/deny permission rules, memory files (`CLAUDE.md` nesting, `@import`), an optional OS sandbox for bash, output styles and a status-line command
+- Layered `settings.json` with allow/ask/deny permission rules and per-directory profiles, memory files (`CLAUDE.md` nesting, `@import`), an optional OS sandbox for bash (no network, or only `allowedDomains` through a filtering proxy), output styles and a status-line command
+- Safety rails: a dry-run preview of what a bash command would touch before the prompt, an audit log of every tool call (`~/.io/audit.jsonl`, `/audit`), secret redaction in tool output
 - Headless mode (`io -p`), session management (`/resume`, `/fork`, `/export`, …), git helpers (`/review`, `/commit`, `/pr`, `--worktree`), `io doctor`/`update`/`completions`
 - Prompt editing: history, Ctrl+R, multi-line, Vim mode, Ctrl+O transcript, Ctrl+B background, queued messages
 - Full-screen TUI and single-shot modes
@@ -95,6 +96,10 @@ io/
 │       ├── rules.rs           # allow/ask/deny rules and their matching
 │       ├── instructions.rs    # Memory files: discovery, @imports, nested loading, notes
 │       ├── os_sandbox.rs      # bubblewrap / Seatbelt command wrapper
+│       ├── netproxy.rs        # domain-filtering HTTP proxy for sandbox.allowedDomains + Linux bridge
+│       ├── dry_run.rs         # bash preview: what a command would delete/overwrite/discard
+│       ├── audit.rs           # audit log (~/.io/audit.jsonl), process-wide path
+│       ├── redact.rs          # secret redaction (tool output, audit entries)
 │       ├── output_style.rs    # Output styles
 │       ├── export.rs          # Session → Markdown
 │       ├── config.rs          # Configuration schema, loading, provider lookups
@@ -623,6 +628,51 @@ read/write/edit/multi_edit/notebook_edit on a file under them, once each.
 `$VISUAL`/`$EDITOR` (leaving the alternate screen), `/init` sends
 `INIT_PROMPT` as a normal turn.
 
+**Safety rails** (`dry_run.rs`, `audit.rs`, `redact.rs`, `netproxy.rs`;
+configured by `[security]` and `SecurityConfig::apply()` in `build_agent`):
+- **Dry run.** `dry_run::preview(command, workdir)` splits with
+  `rules::bash_pieces`, tokenizes each piece (quotes, escapes; `$`/backtick →
+  "can't be known"), strips redirections (reporting overwrites/appends) and
+  describes targets of rm/rmdir/shred/truncate/mv/cp/chmod/chown/sed -i/dd/
+  find -delete: existence, size, directory file counts (walk capped at 200K
+  entries / 1.5 s), glob expansion in the last component only. Git commands
+  that lose work run read-only git (`diff --name-only`, `clean -n`,
+  `rev-list --count`, `stash list`). Max 12 lines. The TUI computes it in
+  `stream::bash_preview` and prints it above the permission dialog;
+  single-shot `prompt_on_stdin` prints it too.
+- **Audit.** `audit::record(Entry)` appends one JSON line per tool call from
+  `Agent::settle` — denied and hook-blocked calls included, with
+  `audit::Decision` (`Allowed`/`Approved`/`Denied`/`Blocked`) carried in
+  `Gated.decision` (`resolve_permission` now returns `Result<Decision, _>`).
+  The path is process-wide (`audit::set_path`), so sub-agents log too; it is
+  `None` (off) until `build_agent` applies the config, so tests never write to
+  `$HOME`. Inputs/outputs are redacted and clipped to 2000 bytes; the file is
+  0600 and rotates to `.1` past 20 MB. `/audit [N|text]` →
+  `info_cmd::audit_lines` in the pager. (Replaces the old `~/.io/audit.log`.)
+- **Redaction.** `redact::redact_tool_output` runs on every tool output in
+  `settle` before nested memory, hooks, events, the session record and the
+  model; it appends a note when it hid anything. Patterns: provider key
+  prefixes, PEM private keys, JWTs, `scheme://user:pw@`, and upper-case
+  `NAME=value` assignments whose name has KEY/SECRET/TOKEN/PASSWORD and whose
+  value mixes letters and digits (placeholders skipped). Process-wide switch
+  `redact::set_enabled` (on by default).
+- **Directory profiles.** `settings::profile_rules` turns
+  `permissions.directories` entries into ordinary rule entries (readOnly →
+  deny `Edit`, noAccess → deny `Read`+`Edit`, ask → ask `Edit`, allowEdits →
+  allow `Edit`); the shared project file can't set `allowEdits`.
+- **Domain allowlist.** `sandbox.allowedDomains` (trusted layers only) →
+  `netproxy::start(domains, current_exe)` (one proxy per allowlist, own
+  thread + runtime, TCP on 127.0.0.1 and a Unix socket in /tmp) →
+  `SandboxPolicy::with_proxy`. The proxy serves CONNECT and absolute-form HTTP,
+  403 for hosts not covered (`host_allowed`: exact or subdomain, `*.x` =
+  subdomains only). Seatbelt: `(deny network*)` then allow
+  `(remote ip "localhost:PORT")`. bwrap: `--unshare-net` stays and
+  `netproxy::bridge_prelude` starts `io __io-net-bridge SOCK PORT READY` in the
+  namespace (handled first thing in `main`), waits for the ready file, then
+  runs the command. `SandboxPolicy::env()` adds the proxy variables to the
+  spawn; `os_sandbox::check` fails closed on Linux without a bridge path.
+  A real-Seatbelt test checks proxy-only egress on macOS.
+
 **OS sandbox** (`os_sandbox.rs`, `BashTool::with_sandbox`,
 `SpawnAgentTool::with_sandbox`): `sandbox.enabled` wraps bash in `bwrap`
 (`--ro-bind / /`, `/tmp` and the project root and `writablePaths` writable,
@@ -1042,6 +1092,10 @@ enabled = false               # reason before answering on every turn (/think, A
 budget_tokens = 8000          # token budget for that reasoning (min 1024)
 keywords = true               # think / think hard / ultrathink raise it for one turn
 
+[security]
+redact_secrets = true         # hide credentials in tool output (model, session DB, audit log)
+audit_log = true              # every tool call in ~/.io/audit.jsonl (/audit)
+
 [permissions]
 default = "agent"   # "allow" | "agent" | "prompt" | "deny"
 allowed_commands = []
@@ -1137,7 +1191,7 @@ struct Cli {
 - Flags: `-p/--print`, `--output-format`, `--max-turns`, `--allowedTools`, `--disallowedTools`, `--append-system-prompt`, `--permission-mode`, `-r/--resume`, `--add-dir`, `--worktree [name]`
 - `io init` - Initialize project-level config
 
-**TUI slash commands**: `/help`, `/new`, `/agent`, `/connect`, `/model`, `/theme`, `/cost`, `/compact`, `/mcp` (`/mcp reconnect`), `/resume`, `/clear`, `/rename`, `/fork`, `/export`, `/status`, `/context` (`/context refresh` = the old catalog lookup), `/todos`, `/hooks`, `/agents`, `/permissions`, `/add-dir`, `/memory`, `/init`, `/output-style`, `/review`, `/commit`, `/pr`, `/doctor`, `/vim`, `/logout`, `/usage`, `/terminal-setup`, `/bug`, `/rewind` (also triggered by pressing Esc twice within 500 ms at the idle prompt), `/undo`, `/pin [n]`, `/compact [N]`, `/branches`, `/repomap`, custom `/<name>` commands, `/plan` (toggle plan mode), `/think [on|off|low|medium|high|<tokens>]` (persists to `[thinking]`), `/exit` (also `/quit`, `/q`).
+**TUI slash commands**: `/help`, `/new`, `/agent`, `/connect`, `/model`, `/theme`, `/cost`, `/compact`, `/mcp` (`/mcp reconnect`), `/resume`, `/clear`, `/rename`, `/fork`, `/export`, `/status`, `/context` (`/context refresh` = the old catalog lookup), `/todos`, `/hooks`, `/agents`, `/permissions`, `/add-dir`, `/memory`, `/init`, `/output-style`, `/review`, `/commit`, `/pr`, `/doctor`, `/vim`, `/logout`, `/usage`, `/terminal-setup`, `/bug`, `/audit [N|text]`, `/rewind` (also triggered by pressing Esc twice within 500 ms at the idle prompt), `/undo`, `/pin [n]`, `/compact [N]`, `/branches`, `/repomap`, custom `/<name>` commands, `/plan` (toggle plan mode), `/think [on|off|low|medium|high|<tokens>]` (persists to `[thinking]`), `/exit` (also `/quit`, `/q`).
 **Command output.** Results go through the scrollback (`line_buf`) via
 `tui.rs::notice` / `print_info_lines` — never straight onto the rows above the
 prompt bar, because `draw_prompt_bar` clears everything from `MAX_INPUT_LINES + 2`
@@ -1277,9 +1331,9 @@ Message history is built inline in `Agent::run_turn_inner`:
 
 ## Testing
 
-The project has 635 unit tests (519 in `io-runtime`, 89 in `io`, 20 in `io-tui`, 7 in
-`io-agents`) plus 79 integration tests (14 in `io-runtime/tests/mcp.rs`, described below, 4 in
-`io-runtime/tests/lsp.rs` against a mock language server, and 61 in
+The project has 665 unit tests (548 in `io-runtime`, 90 in `io`, 20 in `io-tui`, 7 in
+`io-agents`) plus 81 integration tests (14 in `io-runtime/tests/mcp.rs`, described below, 4 in
+`io-runtime/tests/lsp.rs` against a mock language server, and 63 in
 `io-runtime/tests/agent_loop.rs` — full agent-loop runs
 against a scripted mock provider, covering tool execution, permission
 prompting/denial, streaming events, usage tracking, session resumption,
@@ -1351,6 +1405,9 @@ Run with `cargo test`.
 | `tools/{apply_patch,ast,git,sql_query,test_runner,screenshot,lsp}.rs` | hunk parsing / content matching / whitespace tolerance / CRLF / creation / multi-file refusal; structural matches skip comments and strings, metavariable rewrites, language detection; git option-injection refusal and argument building (+ a real repo); SQL tables, write/ATTACH/second-statement refusal, schema; runner detection, quoting, cargo/go/pytest/jest/vitest parsers (+ a real cargo project); URL normalisation (+ real Chrome when present, not in CI); LSP framing, URIs, UTF-16 columns, result formatting |
 | `io-runtime/tests/lsp.rs` | definition/references/hover/symbols/workspace symbols, diagnostics following file changes, retry while indexing, missing server |
 | `sandbox.rs` (code tools) | read tools allowed in plan mode and confined to the project and `Read(...)` rules; patch/rewrite as file writes; test runs judged as their command (denied_commands, Bash ask rules, workdir guard); screenshot network knob |
+| `dry_run.rs`, `audit.rs`, `redact.rs`, `netproxy.rs`, `os_sandbox.rs` (proxy) | word splitting, rm/glob/redirect/mv/cp/chmod/sed previews, git reset/clean/checkout/stash/branch on a real repo, line cap; audit round trip, redaction, 0600, clipping, rotation, summary lines; key/PEM/JWT/URL/assignment redaction and false-positive cases; host matching, request parsing, a live proxy tunnelling/forwarding/refusing (TCP and Unix socket), the bridge end to end, proxy env and bwrap/Seatbelt arguments, real Seatbelt egress on macOS |
+| `settings.rs` (profiles, domains), `io/src/info_cmd.rs` (audit) | profile → rule mapping and trust, enforcement by the checker; allowedDomains merging; `/audit` limits, filters, empty/missing log |
+| `agent_loop.rs` (safety) | secrets hidden from the model and the saved session; audit entries with allowed/denied decisions |
 | `agent_loop.rs` (agents & context) | fork parent recorded, compaction keeping pinned + recent turns, undo restoring a file, parallel read-only sub-agents, refusal of a parallel mutating sub-agent |
 
 ### CI

@@ -4,7 +4,9 @@
 //! Inside the sandbox the whole filesystem is read-only except the project
 //! root, the temp directory and any `sandbox.writablePaths`; credential
 //! directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.io`, …) are hidden; and
-//! the network is cut off unless `sandbox.network` is set. This backs up the
+//! the network is cut off unless `sandbox.network` is set. With
+//! `sandbox.allowedDomains` it is cut off except for io's filtering proxy
+//! (see [`crate::netproxy`]), so only those domains are reachable. This backs up the
 //! permission checker — it limits what an approved command can do, not just
 //! whether it runs.
 //!
@@ -25,6 +27,9 @@ pub struct SandboxPolicy {
     pub writable: Vec<PathBuf>,
     /// Existing directories hidden from the command.
     pub hidden: Vec<PathBuf>,
+    /// Network only through this domain-filtering proxy (overrides
+    /// `network`).
+    pub proxy: Option<crate::netproxy::ProxyRoute>,
 }
 
 impl SandboxPolicy {
@@ -43,7 +48,27 @@ impl SandboxPolicy {
             network,
             writable,
             hidden,
+            proxy: None,
         }
+    }
+
+    /// Allow network access only through `route` (`sandbox.allowedDomains`).
+    pub fn with_proxy(mut self, route: crate::netproxy::ProxyRoute) -> Self {
+        self.proxy = Some(route);
+        self
+    }
+
+    /// Environment variables the sandboxed command needs (the proxy's).
+    pub fn env(&self) -> Vec<(String, String)> {
+        self.proxy
+            .as_ref()
+            .map(crate::netproxy::proxy_env)
+            .unwrap_or_default()
+    }
+
+    /// Whether the command may open connections freely.
+    fn open_network(&self) -> bool {
+        self.network && self.proxy.is_none()
     }
 
     fn writable_paths(&self) -> Vec<&Path> {
@@ -121,16 +146,26 @@ pub fn command_line(
                 "--unshare-uts".into(),
                 "--die-with-parent".into(),
             ]);
-            if !policy.network {
+            if !policy.open_network() {
                 args.push("--unshare-net".into());
             }
+            // With a proxy, a bridge inside the namespace forwards a
+            // localhost port to it (see `netproxy`).
+            let script = match policy
+                .proxy
+                .as_ref()
+                .and_then(crate::netproxy::bridge_prelude)
+            {
+                Some(prelude) => format!("{prelude}{script}"),
+                None => script.to_string(),
+            };
             args.extend([
                 "--chdir".into(),
                 workdir.into(),
                 "--".into(),
                 shell.into(),
                 "-c".into(),
-                script.into(),
+                script,
             ]);
             (program.clone(), args)
         }
@@ -175,10 +210,32 @@ fn seatbelt_profile(policy: &SandboxPolicy) -> String {
             sbpl_quote(dir)
         ));
     }
-    if !policy.network {
+    if !policy.open_network() {
         p.push_str("(deny network*)\n");
     }
+    if let Some(route) = &policy.proxy {
+        // The one way out: io's filtering proxy on localhost.
+        p.push_str(&format!(
+            "(allow network-outbound (remote ip \"localhost:{}\"))\n",
+            route.port
+        ));
+    }
     p
+}
+
+/// Why a policy can't be enforced here, if it can't: on Linux the domain
+/// allowlist needs the bridge executable.
+pub fn check(backend: &Backend, policy: &SandboxPolicy) -> Result<(), String> {
+    if let (Backend::Bubblewrap(_), Some(route)) = (backend, &policy.proxy) {
+        if route.bridge.is_none() {
+            return Err(
+                "sandbox.allowedDomains needs io's network bridge, which this build could not \
+                 locate"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -191,7 +248,94 @@ mod tests {
             network,
             writable: vec![PathBuf::from("/work/cache")],
             hidden: vec![PathBuf::from("/home/u/.ssh")],
+            proxy: None,
         }
+    }
+
+    fn route(bridge: bool) -> crate::netproxy::ProxyRoute {
+        crate::netproxy::ProxyRoute {
+            port: 4242,
+            socket: PathBuf::from("/tmp/io-netproxy.sock"),
+            bridge: bridge.then(|| PathBuf::from("/usr/bin/io")),
+            domains: vec!["github.com".into()],
+        }
+    }
+
+    #[test]
+    fn an_allowlist_cuts_the_network_except_the_proxy() {
+        // Even with `network: true`, the allowlist wins.
+        let p = policy(true).with_proxy(route(true));
+        let (_, args) = command_line(&bwrap(), &p, "sh", "curl x", "/work/proj");
+        assert!(args.contains(&"--unshare-net".to_string()));
+        let script = args.last().unwrap();
+        assert!(script.starts_with("'/usr/bin/io' __io-net-bridge '/tmp/io-netproxy.sock' 4242 "));
+        assert!(script.ends_with("\ncurl x"));
+        assert!(check(&bwrap(), &p).is_ok());
+        assert!(check(&bwrap(), &policy(true).with_proxy(route(false))).is_err());
+
+        let profile = seatbelt_profile(&p);
+        let deny = profile.find("(deny network*)").unwrap();
+        let allow = profile
+            .find("(allow network-outbound (remote ip \"localhost:4242\"))")
+            .unwrap();
+        assert!(deny < allow);
+        assert_eq!(
+            p.env().iter().find(|(k, _)| k == "HTTPS_PROXY").unwrap().1,
+            "http://127.0.0.1:4242"
+        );
+        assert!(policy(true).env().is_empty());
+    }
+
+    /// The real thing on macOS: through the proxy an allowed host answers;
+    /// directly, or a host not on the list, does not.
+    #[test]
+    fn seatbelt_really_limits_the_network_to_the_allowlist() {
+        let Ok(backend @ Backend::SandboxExec(_)) = find_backend() else {
+            eprintln!("skipped: not macOS");
+            return;
+        };
+        if which("curl").is_none() {
+            return;
+        }
+        // An upstream on localhost, allowed by name.
+        let upstream = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let up_port = upstream.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in upstream.incoming().flatten() {
+                use std::io::{Read, Write};
+                let mut conn = conn;
+                let mut buf = [0u8; 1024];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let route = crate::netproxy::start(&["127.0.0.1".to_string()], None).unwrap();
+        let root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let p = SandboxPolicy::new(root.clone(), false, vec![]).with_proxy(route);
+        let run = |script: &str| {
+            let (prog, args) =
+                command_line(&backend, &p, "/bin/sh", script, root.to_str().unwrap());
+            std::process::Command::new(prog)
+                .args(args)
+                .envs(p.env())
+                .output()
+                .unwrap()
+        };
+        let via_proxy = run(&format!("curl -s --max-time 5 http://127.0.0.1:{up_port}/"));
+        assert_eq!(
+            String::from_utf8_lossy(&via_proxy.stdout),
+            "ok",
+            "{via_proxy:?}"
+        );
+        let direct = run(&format!(
+            "curl -s --max-time 5 --noproxy '*' http://127.0.0.1:{up_port}/"
+        ));
+        assert!(!direct.status.success(), "a direct connection got through");
+        let refused =
+            run("curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://example.com/");
+        assert_eq!(String::from_utf8_lossy(&refused.stdout), "403");
     }
 
     fn bwrap() -> Backend {

@@ -253,7 +253,7 @@ impl RuleSet {
 /// `||`, `;`, `|`, `&` and newlines outside quotes. With `inner`, command
 /// substitutions (`$(…)`, backticks, subshell parentheses) also split, so a
 /// deny rule sees what is inside them.
-fn bash_pieces(command: &str, inner: bool) -> Vec<String> {
+pub(crate) fn bash_pieces(command: &str, inner: bool) -> Vec<String> {
     let chars: Vec<char> = command.chars().collect();
     let mut pieces = Vec::new();
     let mut cur = String::new();

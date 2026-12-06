@@ -19,6 +19,9 @@ pub struct Config {
     /// Extended thinking: let the model reason before it answers.
     #[serde(default)]
     pub thinking: ThinkingConfig,
+    /// Secret redaction and the audit log.
+    #[serde(default)]
+    pub security: SecurityConfig,
 }
 
 fn default_theme() -> String {
@@ -726,6 +729,39 @@ pub struct ThinkingConfig {
     pub keywords: bool,
 }
 
+/// `[security]`: what io does with what tools see and do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityConfig {
+    /// Hide credentials found in tool output from the model, the session
+    /// database and the audit log (see `crate::redact`).
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
+    /// Record every tool call in `~/.io/audit.jsonl` (see `crate::audit`).
+    #[serde(default = "default_true")]
+    pub audit_log: bool,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            redact_secrets: true,
+            audit_log: true,
+        }
+    }
+}
+
+impl SecurityConfig {
+    /// Make these settings take effect for the whole process.
+    pub fn apply(&self) {
+        crate::redact::set_enabled(self.redact_secrets);
+        crate::audit::set_path(if self.audit_log {
+            crate::audit::default_path()
+        } else {
+            None
+        });
+    }
+}
+
 fn default_thinking_budget() -> u32 {
     8_000
 }
@@ -764,6 +800,7 @@ impl Default for Config {
             theme: default_theme(),
             hooks: crate::hooks::HooksConfig::default(),
             thinking: ThinkingConfig::default(),
+            security: SecurityConfig::default(),
         }
     }
 }

@@ -33,7 +33,8 @@
 - **Hooks** — run your own shell commands around tool calls, prompts, turns, sessions, notifications and compaction; they can veto a call, ask for confirmation, or feed context back to the model
 - **Rule-based permissions** — `allow` / `ask` / `deny` rules such as `Bash(npm run test:*)`, `Read(./.env)` and `WebFetch(domain:docs.rs)` in layered `settings.json` files (user, project, local, managed), plus `/permissions` and `--add-dir`
 - **Memory** — `CLAUDE.md` / `AGENTS.md` at user, project, nested and local levels, `@import`s, `# note` quick-add, `/memory` and `/init`
-- **OS sandbox** — optional bubblewrap (Linux) / Seatbelt (macOS) confinement for `bash`: read-only filesystem, hidden credentials, no network
+- **OS sandbox** — optional bubblewrap (Linux) / Seatbelt (macOS) confinement for `bash`: read-only filesystem, hidden credentials, and no network or only the domains you list (`sandbox.allowedDomains`)
+- **Safety rails** — a dry-run preview of what a bash command would delete or overwrite before you approve it, an audit log of every tool call (`/audit`), secret redaction in tool output, and per-directory permission profiles (`readOnly`, `noAccess`, `ask`, `allowEdits`)
 - **Output styles & status line** — `/output-style` (concise, explanatory, learning, or your own) and a user-supplied status-line command
 - **Headless mode** — `io -p "prompt"` with stdin piping, `--output-format text|json|stream-json`, `--max-turns`, `--allowedTools`, `--permission-mode`
 - **Sessions** — `/resume`, `--resume <id>`, `/rename`, `/fork`, `/branches` (forks as a tree), `/export`, `/clear`, `/undo`; git helpers `/review`, `/commit`, `/pr` and `io --worktree`
@@ -145,6 +146,27 @@ io config set permissions.allow_network_fetch true
 - Command chaining with `;`, `&`, `|`, `&&`, `||`
 - Subshells, brace groups, HEREDOC, process substitution
 
+**Before you approve a command** — when `bash` asks, io first says what the command would touch, without running it:
+
+```
+    ⚠ deletes build/ (directory · 1,204 files · 38.2 MB)
+    ⚠ overwrites out.txt (2.0 KB)
+    ⚠ git reset --hard: discards changes to 2 files: src/a.rs, src/b.rs
+  allow "bash" (rm -rf build && make > out.txt && git reset --hard)?
+```
+
+It covers `rm`/`rmdir`/`shred`/`truncate`, `mv`/`cp` that replace a file, `chmod`/`chown`, `sed -i`, `dd of=`, redirections that overwrite, `find -delete`, and git commands that throw work away (`reset --hard`, `clean -f`, `checkout -- …`, `restore`, `branch -D`, `stash drop/clear`, `push --force`, which it asks git about read-only). Globs are expanded like the shell would; commands with `$…` or backticks are reported as unknowable instead.
+
+**Audit log** — every tool call, including denied and hook-blocked ones, is appended to `~/.io/audit.jsonl` (mode 0600, rotated at 20 MB): time, session, directory, tool, input, how it was decided (`allowed`, `approved`, `denied`, `blocked`), outcome, duration and the start of the output. `/audit` shows the last 200, `/audit 50` the last 50, `/audit bash` or `/audit denied` filters them.
+
+**Secret redaction** — tool output is scanned for credentials before the model sees it, before it is saved to the session database and before it reaches the audit log: Anthropic/OpenAI/AWS/GitHub/GitLab/Slack/Google/Stripe/Hugging Face/npm keys, PEM private keys, JWTs, passwords in URLs, and `UPPER_CASE_SECRET=value` assignments. Each becomes `[REDACTED <kind>]` (an assignment keeps its name) and the model is told values were hidden. Files on disk are never changed; the model just can't quote a secret back, so it edits around it.
+
+```toml
+[security]
+redact_secrets = true   # hide credentials in tool output
+audit_log = true        # record every tool call in ~/.io/audit.jsonl
+```
+
 ## Modes
 
 ### Interactive REPL
@@ -175,6 +197,7 @@ Launches an interactive session with a streaming agent loop. Commands:
 | `/pin [n]` | Pin turn n (default: the last) so `/compact` keeps it word for word; again to unpin |
 | `/repomap` | Show the symbol map of the source files |
 | `/status` | Version, model, mode, settings files, rules, memory files, MCP, sandbox |
+| `/audit [N \| text]` | Recent tool calls from the audit log, with how each was decided |
 | `/context` | Where the context window is going (`/context refresh` re-fetches model limits) |
 | `/todos` | The model's current task list |
 | `/hooks` | Configured hooks |
@@ -338,6 +361,10 @@ enabled = false         # reason before answering on every turn (/think, Alt+T)
 budget_tokens = 8000    # token budget for that reasoning
 keywords = true         # "think" / "think hard" / "ultrathink" raise it for one turn
 
+[security]
+redact_secrets = true   # hide credentials in tool output from the model and the logs
+audit_log = true        # every tool call in ~/.io/audit.jsonl (/audit)
+
 # Hooks and MCP servers are described in their own sections below.
 
 # Optional: theme = "ocean"  (default, ocean, rose, forest, sunset, mono, breeze, ink, dawn, sand, mint, dusk)
@@ -457,18 +484,21 @@ bash sandbox live in `settings.json` files, merged lowest to highest precedence:
     "ask":   ["Bash(git push:*)"],
     "deny":  ["Read(./.env)", "Read(**/*.pem)", "Bash(rm:*)", "mcp__github__delete_repo"],
     "additionalDirectories": ["../shared"],
-    "defaultMode": "acceptEdits"
+    "defaultMode": "acceptEdits",
+    "directories": { "vendor": "readOnly", "secrets": "noAccess", "migrations": "ask" }
   },
   "outputStyle": "concise",
   "editorMode": "vim",
   "statusLine": { "type": "command", "command": "~/.io/statusline.sh" },
-  "sandbox": { "enabled": true, "network": false, "writablePaths": ["~/.cargo"] }
+  "sandbox": { "enabled": true, "writablePaths": ["~/.cargo"],
+               "allowedDomains": ["crates.io", "static.crates.io", "github.com"] }
 }
 ```
 
 - **Rules** are `Tool` or `Tool(specifier)`. `Bash(prefix:*)` matches a command and its arguments at a word boundary, `Bash(exact command)` matches exactly, `*` is a wildcard. `Read(...)` covers `read`/`glob`/`grep` and `Edit(...)` (alias `Write`) covers `write`/`edit`/`multi_edit`/`notebook_edit`; paths are `./rel` or `/rel` (project root), `~/…`, `//absolute`, or a bare pattern like `*.env` that matches at any depth. `WebFetch(domain:x.com)` covers the domain and its subdomains. MCP tools: `mcp__server`, `mcp__server__*`, or an exact name.
 - **Precedence is deny > ask > allow**, in every permission mode — `permissions.default = "allow"` still honours deny and ask rules. A deny or ask rule fires if it matches *any* part of a compound command (`a && b`, pipes, `$(…)`, backticks, env-prefixed or `/bin/`-qualified forms); an allow rule must cover *every* part and never applies to a command with expansions or redirections. Allow rules never lift plan mode, the sensitive-path or project-root guards, or `denied_commands`.
 - **The shared project file is untrusted** (a cloned repository can ship one), so it may only *restrict*: `deny`/`ask` rules, an output style and `sandbox.enabled: true`. `allow` rules, `additionalDirectories`, `defaultMode`, `statusLine` and the rest of `sandbox` come from the user, local and managed files only. The managed file can also set `"allowManagedPermissionRulesOnly": true` to make its rules the only ones in force.
+- **Directory profiles** (`permissions.directories`) are shorthand for path rules: `readOnly` = deny `Edit(dir)`, `noAccess` = deny `Read(dir)` and `Edit(dir)`, `ask` = ask `Edit(dir)`, `allowEdits` = allow `Edit(dir)`. Directories are relative to the project unless they start with `/` or `~/`, and a profile covers everything inside. The shared project file may set any profile except `allowEdits`. Profiles bind the file tools; `bash` isn't path-checked, so pair them with the OS sandbox to confine shell commands too.
 - `/permissions allow|ask|deny <rule>` and `/permissions remove <rule>` edit `settings.local.json`; `--add-dir` and `/add-dir` add directories for one run.
 
 ### Memory
@@ -561,6 +591,17 @@ filesystem is read-only except the project, the temp directory and
 hidden; and there is no network unless `sandbox.network` is true. If the sandbox
 is enabled but unavailable, bash refuses to run rather than running unconfined.
 `io doctor` shows which.
+
+`sandbox.allowedDomains` opens the network to just those domains (a domain
+covers its subdomains; `*.example.com` means subdomains only), and takes
+precedence over `sandbox.network`. Commands get `HTTP_PROXY`/`HTTPS_PROXY`
+pointing at a small filtering proxy inside io, and the sandbox lets them reach
+nothing else: on macOS the Seatbelt profile allows only the proxy's localhost
+port; on Linux bubblewrap keeps the network namespace isolated and io starts a
+bridge inside it to the proxy's Unix socket. HTTPS goes through `CONNECT`
+tunnels, so certificates are checked end to end as usual. Clients that ignore
+the proxy variables can't connect at all, and a host not on the list gets
+`403 … is not in sandbox.allowedDomains`.
 
 ### Output styles and status line
 
@@ -719,6 +760,10 @@ io/
 │       ├── rules.rs             # allow/ask/deny rules: Bash(…), Read(…), Edit(…), WebFetch(domain:…)
 │       ├── instructions.rs      # Memory files: CLAUDE.md/AGENTS.md discovery, @imports, nested loading
 │       ├── os_sandbox.rs        # bubblewrap / Seatbelt wrapper for bash
+│       ├── netproxy.rs          # domain-filtering proxy for sandbox.allowedDomains (+ Linux bridge)
+│       ├── dry_run.rs           # what a bash command would delete/overwrite, shown before approval
+│       ├── audit.rs             # ~/.io/audit.jsonl: every tool call and how it was decided
+│       ├── redact.rs            # secret redaction in tool output
 │       ├── output_style.rs      # Output styles (built-in and custom markdown)
 │       ├── export.rs            # Session → Markdown
 │       ├── mcp/                 # MCP client: config + trust, stdio/HTTP/SSE transports, tools
@@ -860,7 +905,7 @@ cargo build
 cargo run -- "your prompt"
 cargo run --
 
-# Run tests (635 unit tests + 79 integration tests; the MCP and LSP tests need `python3`)
+# Run tests (665 unit tests + 81 integration tests; the MCP and LSP tests need `python3`)
 cargo test
 
 # Add a new provider

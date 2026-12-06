@@ -144,6 +144,8 @@ pub(crate) async fn build_agent(
     if run_opts.bypass_permissions {
         config.permissions.default = "allow".to_string();
     }
+    // Redaction and the audit log are process-wide (sub-agents included).
+    config.security.apply();
     let keys = io_runtime::config::KeyStore::load();
     let model_id = config.provider.active_model();
     let pricing_override = config
@@ -175,13 +177,28 @@ pub(crate) async fn build_agent(
     let hooks = io_runtime::Hooks::new(config.hooks.clone(), project_root.clone())
         .with_session_gate(session_gate());
     let settings = io_runtime::settings::Settings::load(&project_root);
-    let sandbox = settings.sandbox.enabled.then(|| {
-        io_runtime::os_sandbox::SandboxPolicy::new(
-            project_root.clone(),
-            settings.sandbox.network,
-            settings.sandbox.writable_paths.clone(),
-        )
-    });
+    let sandbox = match settings.sandbox.enabled {
+        false => None,
+        true => {
+            let policy = io_runtime::os_sandbox::SandboxPolicy::new(
+                project_root.clone(),
+                settings.sandbox.network,
+                settings.sandbox.writable_paths.clone(),
+            );
+            if settings.sandbox.allowed_domains.is_empty() {
+                Some(policy)
+            } else {
+                // Only these domains, through io's proxy. The Linux sandbox
+                // reaches it through this binary run as a bridge.
+                let route = io_runtime::netproxy::start(
+                    &settings.sandbox.allowed_domains,
+                    std::env::current_exe().ok(),
+                )
+                .map_err(|e| anyhow::anyhow!("sandbox network proxy: {e}"))?;
+                Some(policy.with_proxy(route))
+            }
+        }
+    };
     let mut checker = permissions::apply(
         io_runtime::sandbox::PermissionChecker::from(&config.permissions)
             .with_project_root(project_root.clone())
@@ -374,6 +391,9 @@ fn ask_permission(dialog: &PermissionDialog) -> (PermissionReply, &'static str) 
 // ── Single-shot ────────────────────────────────────────────────────────────────
 
 fn prompt_on_stdin(name: &str, input: &serde_json::Value) -> io_runtime::PermissionReply {
+    for line in crate::stream::preview_lines(&crate::stream::bash_preview(name, input)) {
+        println!("{line}");
+    }
     let detail = tool_detail(name, input);
     if detail.is_empty() {
         print!("  allow tool \"{name}\"? [y]es / [a]lways / [N]o: ");
@@ -766,6 +786,20 @@ pub async fn run_interactive(
                     Err(_) => "usage: /compact [number of recent turns to keep]".to_string(),
                 };
                 let _ = notice(&line_buf, &theme, &msg);
+                if from_splash && !notice_shown() {
+                    is_splash = true;
+                }
+                continue;
+            }
+            _ if input == "/audit" || input.starts_with("/audit ") => {
+                let arg = input["/audit".len()..].trim();
+                let lines = info_cmd::audit_lines(io_runtime::audit::path().as_deref(), arg);
+                let _ = io_tui::pager::show(&lines, "audit log");
+                let _ = crossterm::execute!(
+                    std::io::stdout(),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+                );
+                let _ = render_scroll_view(&line_buf.lock().unwrap(), 0, &theme, PROMPT_BAR_HEIGHT);
                 if from_splash && !notice_shown() {
                     is_splash = true;
                 }
@@ -1695,6 +1729,16 @@ pub async fn run_interactive(
                 // press is required to trigger it.
                 let pending = pending_for_listener.lock().unwrap().take();
                 if let Some(pending) = pending {
+                    // What the command would touch, above the question.
+                    for line in crate::stream::preview_lines(&pending.preview) {
+                        print!(
+                            "\r\n\x1b[33m{}\x1b[0m",
+                            io_tui::render::sanitize_status(&line)
+                        );
+                    }
+                    if !pending.preview.is_empty() {
+                        print!("\r\n");
+                    }
                     let dialog = permission_dialog(&pending);
                     let (reply, echo) = ask_permission(&dialog);
                     print!("  → {echo}\r\n");
@@ -1859,14 +1903,17 @@ async fn status_report(
     let session = agent.session_snapshot().await;
     let mcp = mcp_cmd::manager();
     let thinking = agent.thinking();
-    let sandbox = if settings.sandbox.enabled {
-        if settings.sandbox.network {
-            "on (network allowed)"
-        } else {
-            "on (no network)"
-        }
+    let sandbox = if !settings.sandbox.enabled {
+        "off".to_string()
+    } else if !settings.sandbox.allowed_domains.is_empty() {
+        format!(
+            "on (network only to {})",
+            settings.sandbox.allowed_domains.join(", ")
+        )
+    } else if settings.sandbox.network {
+        "on (network allowed)".to_string()
     } else {
-        "off"
+        "on (no network)".to_string()
     };
     let count = |list| settings.rules_in(list).len();
     info_cmd::status_lines(&info_cmd::Status {
@@ -1901,7 +1948,7 @@ async fn status_report(
             count(io_runtime::settings::RuleList::Deny),
         ),
         mcp: (mcp.states().len(), mcp.tool_count()),
-        sandbox,
+        sandbox: &sandbox,
         memory_files: io_runtime::instructions::discover(root, &cwd, home.as_deref())
             .into_iter()
             .map(|f| f.label)
@@ -2062,6 +2109,7 @@ mod tests {
         PendingPerm {
             name: name.to_string(),
             detail: detail.to_string(),
+            preview: Vec::new(),
             respond,
         }
     }

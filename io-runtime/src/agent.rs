@@ -60,6 +60,7 @@ pub enum AgentEvent {
 /// (e.g. single-shot mode, where there is no event channel to ask through).
 pub type PromptFn = Arc<dyn Fn(&str, &serde_json::Value) -> PermissionReply + Send + Sync>;
 
+use crate::audit::Decision;
 use crate::config::ThinkingConfig;
 use crate::hooks::Hooks;
 use crate::memory::SessionStore;
@@ -753,28 +754,33 @@ impl Agent {
                 // pre_tool_use hooks run before the permission check: they can
                 // veto a call or force a prompt, but never grant permission
                 // that the checker withholds.
-                let verdict = match self.hooks.pre_tool_use(&session_id, name, input).await {
-                    Err(reason) => Err(format!("blocked by pre_tool_use hook: {reason}")),
-                    Ok(pre) => match self
-                        .resolve_permission(
-                            name,
-                            input,
-                            token_tx,
-                            force_prompt || pre.ask,
-                            &session_id,
-                        )
-                        .await
-                    {
-                        Err(denial) => Err(denial),
-                        Ok(()) => Ok(pre.context),
-                    },
-                };
+                let (verdict, decision) =
+                    match self.hooks.pre_tool_use(&session_id, name, input).await {
+                        Err(reason) => (
+                            Err(format!("blocked by pre_tool_use hook: {reason}")),
+                            Decision::Blocked,
+                        ),
+                        Ok(pre) => match self
+                            .resolve_permission(
+                                name,
+                                input,
+                                token_tx,
+                                force_prompt || pre.ask,
+                                &session_id,
+                            )
+                            .await
+                        {
+                            Err(denial) => (Err(denial), Decision::Denied),
+                            Ok(how) => (Ok(pre.context), how),
+                        },
+                    };
                 let gated = Gated {
                     id: id.clone(),
                     name: name.clone(),
                     input: input.clone(),
                     start,
                     verdict,
+                    decision,
                 };
                 let mut sink = Sink {
                     written: &mut written_this_turn,
@@ -902,7 +908,8 @@ impl Agent {
     /// Resolve the permission decision for one tool call. `Prompt` decisions
     /// ask through the event channel when streaming, or the blocking
     /// `prompt_fn` otherwise; with no way to ask, the call is denied.
-    /// Returns the denial message the model should see on `Err`.
+    /// Returns how the call was let through (for the audit log), or the
+    /// denial message the model should see on `Err`.
     async fn resolve_permission(
         &self,
         name: &str,
@@ -910,7 +917,7 @@ impl Agent {
         token_tx: Option<&tokio::sync::mpsc::Sender<AgentEvent>>,
         force_prompt: bool,
         session_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Decision, String> {
         let in_plan_mode = self.interaction_mode() == InteractionMode::Plan;
         if name == "exit_plan_mode" && !in_plan_mode {
             return Err(
@@ -926,7 +933,7 @@ impl Agent {
             decision
         };
         match effective {
-            PermissionLevel::Allow => Ok(()),
+            PermissionLevel::Allow => Ok(Decision::Allowed),
             PermissionLevel::Deny
                 if in_plan_mode
                     && (is_file_write_tool(name)
@@ -989,11 +996,11 @@ impl Agent {
                     return match reply {
                         PermissionReply::AllowOnce => {
                             self.set_interaction_mode(InteractionMode::Default);
-                            Ok(())
+                            Ok(Decision::Approved)
                         }
                         PermissionReply::AllowSession => {
                             self.set_interaction_mode(InteractionMode::AcceptEdits);
-                            Ok(())
+                            Ok(Decision::Approved)
                         }
                         PermissionReply::Deny => Err(
                             "The user did not approve the plan, so plan mode stays on. Ask what \
@@ -1003,14 +1010,14 @@ impl Agent {
                     };
                 }
                 match reply {
-                    PermissionReply::AllowOnce => Ok(()),
+                    PermissionReply::AllowOnce => Ok(Decision::Approved),
                     PermissionReply::AllowSession if name == "spawn_agent" => {
                         // Per-agent-id approval: "always" approves only the
                         // agent roles this call asked for.
                         for id in crate::sandbox::spawn_agent_ids(input) {
                             self.permissions.allow_for_session(name, Some(&id));
                         }
-                        Ok(())
+                        Ok(Decision::Approved)
                     }
                     // "Always" for a test run approves that exact command,
                     // as it would for bash (that is how it is checked).
@@ -1020,7 +1027,7 @@ impl Agent {
                         {
                             self.permissions.allow_for_session("bash", Some(&cmd));
                         }
-                        Ok(())
+                        Ok(Decision::Approved)
                     }
                     PermissionReply::AllowSession => {
                         let command = if name == "bash" {
@@ -1032,7 +1039,7 @@ impl Agent {
                             None
                         };
                         self.permissions.allow_for_session(name, command);
-                        Ok(())
+                        Ok(Decision::Approved)
                     }
                     PermissionReply::Deny => Err(format!("tool {name} denied by user")),
                 }
@@ -1057,7 +1064,9 @@ impl Agent {
                         media_type: i.media_type,
                         data: i.data,
                     }));
-                let mut output = run.output;
+                // Secrets in the output are hidden before the model, the
+                // hooks, the session database or the audit log see them.
+                let mut output = crate::redact::redact_tool_output(run.output);
                 // A file read or changed under a directory with its own
                 // memory file brings that file's instructions along.
                 if run.success && (g.name == "read" || is_file_write_tool(&g.name)) {
@@ -1102,7 +1111,15 @@ impl Agent {
             duration_ms: g.start.elapsed().as_millis() as u64,
             pre_edit_snapshot: snapshot,
         };
-        append_audit_log(&record);
+        crate::audit::record(crate::audit::Entry::new(
+            session_id,
+            &record.tool_name,
+            &record.input,
+            g.decision,
+            success,
+            record.duration_ms,
+            &record.output,
+        ));
         sink.calls.push(record);
         sink.results.push(ContentBlock::ToolResult {
             tool_use_id: g.id,
@@ -1226,6 +1243,8 @@ struct Gated {
     input: serde_json::Value,
     start: std::time::Instant,
     verdict: Result<Option<String>, String>,
+    /// How the permission check (or a hook) decided, for the audit log.
+    decision: Decision,
 }
 
 /// Where `settle` records what the calls produced.
@@ -1277,27 +1296,4 @@ impl UsageTally {
             || self.cache_read_tokens > 0
             || self.cache_write_tokens > 0
     }
-}
-
-fn audit_log_path() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".io").join("audit.log"))
-}
-
-fn append_audit_log(record: &crate::types::ToolCallRecord) {
-    let Some(path) = audit_log_path() else { return };
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    else {
-        return;
-    };
-    let entry = serde_json::json!({
-        "ts": chrono::Utc::now().to_rfc3339(),
-        "tool": record.tool_name,
-        "success": record.success,
-        "duration_ms": record.duration_ms,
-    });
-    let line = format!("{}\n", entry);
-    let _ = std::io::Write::write_all(&mut file, line.as_bytes());
 }

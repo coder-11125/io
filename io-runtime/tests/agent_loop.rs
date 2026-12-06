@@ -2297,3 +2297,92 @@ async fn a_patch_applied_by_the_agent_is_undone_by_rewind() {
     assert_eq!(result.files_restored, vec![path]);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\nthree\n");
 }
+
+#[tokio::test]
+async fn secrets_in_tool_output_never_reach_the_model_or_the_session() {
+    let file = temp_path("io-test-env", ".env");
+    std::fs::write(
+        &file,
+        "DATABASE_PASSWORD=hunter2hunter2\nKEY=sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123\n",
+    )
+    .unwrap();
+    let provider = MockProvider::new(vec![
+        tool_response(
+            "read",
+            serde_json::json!({"file_path": file.to_str().unwrap()}),
+        ),
+        text_response("ok"),
+    ]);
+    let db = temp_path("io-test", ".db");
+    let agent = make_agent_at(
+        provider.clone(),
+        PermissionChecker::new("allow"),
+        db.clone(),
+        None,
+    );
+    agent.run_turn("read the env file").await.unwrap();
+
+    let requests = provider.recorded_requests();
+    let sent: String = requests[1]
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !sent.contains("hunter2hunter2") && !sent.contains("sk-ant-api03"),
+        "{sent}"
+    );
+    assert!(
+        sent.contains("DATABASE_PASSWORD=[REDACTED secret]"),
+        "{sent}"
+    );
+    assert!(sent.contains("[REDACTED anthropic key]"));
+    assert!(sent.contains("io hid 2 secret value(s)"));
+
+    let store = SessionStore::with_path(db).unwrap();
+    let session = store.load_session(agent.session_id().await).unwrap();
+    let saved = &session.turns[0].tool_calls[0].output;
+    assert!(!saved.contains("hunter2hunter2") && !saved.contains("sk-ant-api03"));
+    // The file itself is untouched.
+    assert!(std::fs::read_to_string(&file)
+        .unwrap()
+        .contains("hunter2hunter2"));
+}
+
+#[tokio::test]
+async fn every_call_lands_in_the_audit_log_with_its_decision() {
+    let log = temp_path("io-test-audit", ".jsonl");
+    io_runtime::audit::set_path(Some(log.clone()));
+    let target = temp_path("io-test-audit-write", ".txt");
+    let provider = MockProvider::new(vec![
+        tool_response("glob", serde_json::json!({"pattern": "*.nothing-here"})),
+        tool_response(
+            "write",
+            serde_json::json!({"path": target.to_str().unwrap(), "content": "x"}),
+        ),
+        text_response("done"),
+    ]);
+    let agent = make_agent(provider, PermissionChecker::new("prompt"));
+    agent.run_turn("look, then write").await.unwrap();
+    let session = agent.session_id().await.to_string();
+
+    // Other tests may log here too: keep this session's entries.
+    let entries: Vec<_> = io_runtime::audit::tail(&log, 1000, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.session == session)
+        .collect();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0].tool, "glob");
+    assert_eq!(entries[0].decision, io_runtime::audit::Decision::Allowed);
+    assert_eq!(entries[1].tool, "write");
+    assert_eq!(entries[1].decision, io_runtime::audit::Decision::Denied);
+    assert!(!entries[1].success);
+    assert!(!target.exists());
+}

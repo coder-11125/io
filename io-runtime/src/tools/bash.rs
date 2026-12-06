@@ -677,10 +677,11 @@ fn spawn_child(
         }
         Some(policy) => {
             let backend = crate::os_sandbox::find_backend().map_err(std::io::Error::other)?;
+            crate::os_sandbox::check(&backend, policy).map_err(std::io::Error::other)?;
             let (program, args) =
                 crate::os_sandbox::command_line(&backend, policy, shell, &guarded, workdir);
             let mut cmd = tokio::process::Command::new(program);
-            cmd.args(args);
+            cmd.args(args).envs(policy.env());
             cmd
         }
     };

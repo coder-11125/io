@@ -16,6 +16,9 @@ pub type LineBuf = Arc<Mutex<VecDeque<String>>>;
 pub struct PendingPerm {
     pub name: String,
     pub detail: String,
+    /// For `bash`: what the command would touch (see `io_runtime::dry_run`),
+    /// shown above the dialog.
+    pub preview: Vec<String>,
     pub respond: tokio::sync::oneshot::Sender<io_runtime::PermissionReply>,
 }
 
@@ -143,9 +146,11 @@ fn process_ev(
             // single-shot mode answers via `prompt_fn` instead. Nothing is
             // printed here — the picker draws its own title and options.
             let detail = tool_detail(&name, &input);
+            let preview = bash_preview(&name, &input);
             *pending_perm.lock().unwrap() = Some(PendingPerm {
                 name,
                 detail,
+                preview,
                 respond,
             });
         }
@@ -158,6 +163,28 @@ fn process_ev(
             let _ = std::io::stdout().flush();
         }
     }
+}
+
+/// The dry-run lines for a `bash` call: what it would delete, overwrite or
+/// discard, judged in its `workdir` (else the current directory).
+pub fn bash_preview(name: &str, input: &serde_json::Value) -> Vec<String> {
+    if name != "bash" {
+        return Vec::new();
+    }
+    let Some(command) = input.get("command").and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let workdir = match input.get("workdir").and_then(|v| v.as_str()) {
+        Some(w) => cwd.join(w),
+        None => cwd,
+    };
+    io_runtime::dry_run::preview(command, &workdir)
+}
+
+/// Preview lines as printed above a permission prompt.
+pub fn preview_lines(preview: &[String]) -> Vec<String> {
+    preview.iter().map(|l| format!("    ⚠ {l}")).collect()
 }
 
 // ── Streaming print loop ───────────────────────────────────────────────────────

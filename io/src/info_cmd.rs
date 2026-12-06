@@ -1,5 +1,5 @@
 //! Read-only reports behind `/status`, `/context`, `/hooks`, `/agents`,
-//! `/todos`, `/bug` and `/terminal-setup`. Each builds plain lines so it can
+//! `/todos`, `/audit`, `/bug` and `/terminal-setup`. Each builds plain lines so it can
 //! be tested and shown in the REPL or printed.
 
 use io_runtime::hooks::{HookEntry, HooksConfig};
@@ -205,6 +205,46 @@ pub fn todos_lines(turns: &[Turn]) -> Vec<String> {
     lines
 }
 
+/// `/audit [N | text]`: the last N tool calls in the audit log (200 by
+/// default), or the last 200 whose tool, decision or input mentions `text`.
+pub fn audit_lines(path: Option<&std::path::Path>, arg: &str) -> Vec<String> {
+    let Some(path) = path else {
+        return vec![
+            "The audit log is off. Turn it on with `audit_log = true` under [security] in \
+             ~/.io/config.toml."
+                .into(),
+        ];
+    };
+    let (limit, filter) = match arg.parse::<usize>() {
+        Ok(n) if n > 0 => (n, None),
+        _ if arg.is_empty() => (200, None),
+        _ => (200, Some(arg)),
+    };
+    let entries = match io_runtime::audit::tail(path, limit, filter) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return vec![format!("No tool calls recorded yet ({}).", path.display())]
+        }
+        Err(e) => return vec![format!("{}: {e}", path.display())],
+    };
+    if entries.is_empty() {
+        return vec![format!("No entries match \"{arg}\" in {}.", path.display())];
+    }
+    let mut lines = vec![
+        format!(
+            "{} — last {} call(s){}",
+            path.display(),
+            entries.len(),
+            filter
+                .map(|f| format!(" matching \"{f}\""))
+                .unwrap_or_default()
+        ),
+        String::new(),
+    ];
+    lines.extend(entries.iter().map(io_runtime::audit::summary_line));
+    lines
+}
+
 pub fn bug_lines(version: &str, provider: &str, model: &str) -> Vec<String> {
     vec![
         format!("Found a bug? Open an issue: {ISSUES_URL}"),
@@ -359,6 +399,41 @@ mod tests {
             .iter()
             .any(|l| l.contains("linter") && l.contains("sub-agent*")));
         assert!(lines.last().unwrap().contains("custom"));
+    }
+
+    #[test]
+    fn the_audit_report_reads_filters_and_explains() {
+        use io_runtime::audit::{append_to, Decision, Entry};
+        assert!(audit_lines(None, "")[0].contains("audit log is off"));
+        let path =
+            std::env::temp_dir().join(format!("io_audit_cmd_{}.jsonl", uuid::Uuid::new_v4()));
+        assert!(audit_lines(Some(&path), "")[0].starts_with("No tool calls recorded yet"));
+        for (tool, decision) in [
+            ("read", Decision::Allowed),
+            ("bash", Decision::Denied),
+            ("edit", Decision::Approved),
+        ] {
+            let e = Entry::new(
+                "s",
+                tool,
+                &serde_json::json!({"path": "x"}),
+                decision,
+                true,
+                10,
+                "",
+            );
+            append_to(&path, &e).unwrap();
+        }
+        let all = audit_lines(Some(&path), "");
+        assert!(all[0].ends_with("last 3 call(s)"), "{}", all[0]);
+        assert_eq!(all.len(), 5);
+        let two = audit_lines(Some(&path), "2");
+        assert!(two[2].contains("bash") && two[3].contains("edit"));
+        let denied = audit_lines(Some(&path), "denied");
+        assert!(denied[0].ends_with("matching \"denied\""));
+        assert_eq!(denied.len(), 3);
+        assert!(audit_lines(Some(&path), "nothing-like-this")[0].starts_with("No entries match"));
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

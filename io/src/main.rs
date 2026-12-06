@@ -189,6 +189,16 @@ enum ConfigAction {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Inside a Linux sandbox with `sandbox.allowedDomains`, io runs itself as
+    // the bridge to its network proxy (see `io_runtime::netproxy`).
+    #[cfg(unix)]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.get(1).map(String::as_str) == Some(io_runtime::netproxy::BRIDGE_SUBCOMMAND) {
+            io_runtime::netproxy::run_bridge(&args[2..])?;
+            return Ok(());
+        }
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::builder()

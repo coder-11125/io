@@ -53,6 +53,10 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/todos", "The model's current task list"),
     ("/hooks", "Configured hooks"),
+    (
+        "/audit",
+        "Recent tool calls from the audit log: /audit [N | text]",
+    ),
     ("/agents", "Available agents and sub-agents"),
     ("/doctor", "Check the installation and environment"),
     (
