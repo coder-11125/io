@@ -1,3 +1,4 @@
+pub mod inline_image;
 pub mod modal;
 pub mod pager;
 pub mod picker;
@@ -5,8 +6,10 @@ pub mod popup;
 pub mod raw;
 pub mod readline;
 pub mod render;
+pub mod review;
 pub mod settings;
 pub mod theme;
+pub mod timeline;
 
 /// Canonical slash-command list shared by the splash screen and the active-session popup.
 pub const SLASH_COMMANDS: &[(&str, &str)] = &[
@@ -53,6 +56,18 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/todos", "The model's current task list"),
     ("/hooks", "Configured hooks"),
+    (
+        "/changes",
+        "Review file changes hunk by hunk and revert some: /changes [all | N turns]",
+    ),
+    (
+        "/timeline",
+        "This session turn by turn: tool calls, failures, edits; Enter opens a turn",
+    ),
+    (
+        "/search",
+        "Search every session's prompts and replies: /search <words>",
+    ),
     (
         "/audit",
         "Recent tool calls from the audit log: /audit [N | text]",

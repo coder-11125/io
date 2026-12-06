@@ -105,7 +105,30 @@ fn process_ev(
     theme: Theme,
     line_buf: &LineBuf,
 ) {
+    match &ev {
+        AgentEvent::Text(d) | AgentEvent::Thinking(d) => {
+            meter_update(|m| m.streamed_chars += d.len())
+        }
+        AgentEvent::Meter {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            cost,
+            output_cost_per_1k,
+        } => meter_update(|m| {
+            *m = LiveMeter {
+                input_tokens: *input_tokens + *cache_read_tokens + *cache_write_tokens,
+                output_tokens: *output_tokens,
+                cost: *cost,
+                output_cost_per_1k: *output_cost_per_1k,
+                streamed_chars: 0,
+            }
+        }),
+        _ => {}
+    }
     match ev {
+        AgentEvent::Meter { .. } => {}
         AgentEvent::Text(delta) => {
             let (display, thought) = parser.feed(&delta);
             text.push_str(&display);
@@ -132,8 +155,15 @@ fn process_ev(
             name,
             output,
             success,
+            images,
         } => {
             render_tool_done(&name, &output, success, &theme);
+            // Drawn inline where the terminal can (kitty, iTerm2, …); the
+            // scrollback keeps a placeholder line.
+            for image in &images {
+                let label = io_tui::inline_image::show(&image.media_type, &image.data);
+                push_line(line_buf, format!("    {label}"));
+            }
             let icon = if success { "✓" } else { "✗" };
             push_line(line_buf, format!("  ╰ {name}  {icon}"));
         }
@@ -163,6 +193,72 @@ fn process_ev(
             let _ = std::io::stdout().flush();
         }
     }
+}
+
+/// The turn's running token and cost totals for the status row: what the
+/// model calls so far have billed, plus an estimate (4 characters a token)
+/// for the response still streaming.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveMeter {
+    /// Input including prompt-cache traffic.
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub cost: Option<f64>,
+    pub output_cost_per_1k: Option<f64>,
+    /// Text and reasoning streamed since the last billed total.
+    pub streamed_chars: usize,
+}
+
+impl LiveMeter {
+    /// `↑12.3K ↓1.2K · $0.042`; a `~` marks numbers that include the
+    /// estimate. Empty before anything is known.
+    pub fn label(&self) -> String {
+        let estimate = self.streamed_chars.div_ceil(4) as u32;
+        if self.input_tokens == 0 && self.output_tokens == 0 && estimate == 0 {
+            return String::new();
+        }
+        let approx = if estimate > 0 { "~" } else { "" };
+        let mut s = format!(
+            "↑{} ↓{approx}{}",
+            short_count(self.input_tokens),
+            short_count(self.output_tokens + estimate)
+        );
+        let extra = self
+            .output_cost_per_1k
+            .map(|r| estimate as f64 / 1000.0 * r);
+        match (self.cost, extra) {
+            (Some(c), Some(e)) => s.push_str(&format!(" · {approx}${:.3}", c + e)),
+            (None, Some(e)) if self.input_tokens == 0 => s.push_str(&format!(" · ~${e:.3}")),
+            (Some(c), None) => s.push_str(&format!(" · ${c:.3}")),
+            _ => {}
+        }
+        s
+    }
+}
+
+fn short_count(n: u32) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1000 {
+        format!("{:.1}K", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+static METER: std::sync::Mutex<Option<LiveMeter>> = std::sync::Mutex::new(None);
+
+fn meter_update(f: impl FnOnce(&mut LiveMeter)) {
+    let mut guard = METER.lock().unwrap_or_else(|e| e.into_inner());
+    let m = guard.get_or_insert_with(LiveMeter::default);
+    f(m);
+    io_tui::render::set_live_meter(&m.label());
+}
+
+/// Start a new turn's meter (the last turn's stays shown until then).
+pub fn reset_meter() {
+    *METER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    io_tui::render::set_live_meter("");
 }
 
 /// The dry-run lines for a `bash` call: what it would delete, overwrite or
@@ -288,6 +384,29 @@ pub async fn blink_and_print(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_meter_adds_an_estimate_for_text_still_streaming() {
+        let mut m = super::LiveMeter::default();
+        assert_eq!(m.label(), "");
+        m.streamed_chars = 400;
+        m.output_cost_per_1k = Some(0.015);
+        assert_eq!(m.label(), "↑0 ↓~100 · ~$0.002");
+        m = super::LiveMeter {
+            input_tokens: 12_300,
+            output_tokens: 1_000,
+            cost: Some(0.05),
+            output_cost_per_1k: Some(0.015),
+            streamed_chars: 4_000,
+        };
+        assert_eq!(m.label(), "↑12.3K ↓~2.0K · ~$0.065");
+        m.streamed_chars = 0;
+        assert_eq!(m.label(), "↑12.3K ↓1.0K · $0.050");
+        m.cost = None;
+        m.output_cost_per_1k = None;
+        assert_eq!(m.label(), "↑12.3K ↓1.0K");
+    }
+
     use super::ThinkParser;
 
     fn feed_all(chunks: &[&str]) -> (String, String) {

@@ -1542,6 +1542,44 @@ async fn images_a_tool_returns_follow_the_tool_results_to_the_model() {
 }
 
 #[tokio::test]
+async fn streaming_reports_running_totals_and_tool_images() {
+    let file = temp_path("io-test-meter", ".png");
+    std::fs::write(&file, PNG_BYTES).unwrap();
+    let provider = MockProvider::new(vec![
+        tool_response(
+            "read",
+            serde_json::json!({"file_path": file.to_str().unwrap()}),
+        ),
+        text_response("a pixel"),
+    ]);
+    let agent = make_agent(provider, PermissionChecker::new("allow"));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
+    let consumer = tokio::spawn(async move {
+        let mut meters = Vec::new();
+        let mut images = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::Meter {
+                    input_tokens,
+                    output_tokens,
+                    ..
+                } => meters.push((input_tokens, output_tokens)),
+                AgentEvent::ToolDone { images: i, .. } => images.extend(i),
+                _ => {}
+            }
+        }
+        (meters, images)
+    });
+    agent.run_turn_streaming("look", tx).await.unwrap();
+    let (meters, images) = consumer.await.unwrap();
+    // One meter per model call, each a running total for the turn.
+    assert_eq!(meters, [(100, 10), (200, 20)]);
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].media_type, "image/png");
+    std::fs::remove_file(&file).ok();
+}
+
+#[tokio::test]
 async fn attached_images_lead_the_user_message_and_are_noted_in_history() {
     let provider = MockProvider::new(vec![text_response("I see it")]);
     let db = temp_path("io-test", ".db");

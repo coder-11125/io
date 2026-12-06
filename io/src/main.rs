@@ -16,6 +16,7 @@ mod login;
 mod mcp_cmd;
 mod memory_cmd;
 mod model;
+mod notify;
 mod permissions;
 mod run_opts;
 mod session_cmd;
@@ -179,6 +180,14 @@ enum SessionAction {
     },
     /// Show sessions as a tree, forks under the session they came from
     Tree,
+    /// Full-text search over every session's prompts and replies
+    Search {
+        /// Words that must all appear (the last may be a prefix)
+        query: Vec<String>,
+        /// Most matches to show
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -355,6 +364,15 @@ async fn handle_session(action: SessionAction) -> anyhow::Result<()> {
             session.metadata.name = session.metadata.name.map(|n| format!("{n} (fork)"));
             store.save_session(&session).await?;
             println!("{}", session.id);
+        }
+        SessionAction::Search { query, limit } => {
+            let hits = store.search(&query.join(" "), limit)?;
+            if hits.is_empty() {
+                println!("No matches.");
+            }
+            for hit in &hits {
+                println!("{}", session_cmd::search_line(hit, false));
+            }
         }
         SessionAction::Tree => {
             let sessions = store.list_sessions()?;

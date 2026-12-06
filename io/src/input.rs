@@ -659,6 +659,7 @@ pub fn tui_read_line(
 
     loop {
         let ev = event::read()?;
+        io_tui::render::track_focus(&ev);
         match ev {
             Event::Resize(_, _) => {
                 handle_resize_with_height(current_prompt_height)?;
@@ -1446,7 +1447,9 @@ pub fn splash_read_line(
     };
 
     loop {
-        match event::read()? {
+        let ev = event::read()?;
+        io_tui::render::track_focus(&ev);
+        match ev {
             Event::Resize(_, _) => {
                 layout = io_tui::render::draw_splash(
                     &buf,

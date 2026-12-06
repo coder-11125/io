@@ -18,6 +18,7 @@ pub mod pricing;
 pub mod provider;
 pub mod redact;
 pub mod repomap;
+pub mod review;
 pub mod rewind;
 pub mod rules;
 pub mod sandbox;

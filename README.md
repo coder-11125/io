@@ -43,6 +43,11 @@
 - **Agent memory** — the `remember` tool saves durable notes to `.io/MEMORY.md` (or `~/.io/MEMORY.md`), loaded into every later session
 - **Smarter compaction** — `/compact N` keeps the last N turns as they are, and `/pin` keeps chosen turns word for word
 - **Repo map** — an optional map of the symbols in each source file (`session.repo_map`, `/repomap`) so the model knows the codebase's shape from the first turn
+- **Review changes** — `/changes` shows what the last turn (or N turns, or the whole session) changed, side by side or unified, and lets you revert single hunks; the model is told what you reverted
+- **Search and timeline** — `/search` (and `io session search`) finds any prompt or reply across every session; `/timeline` lists this session turn by turn with tool calls, failures, edits and cost, and opens the transcript at a turn
+- **Live meter** — tokens and cost of the running turn in the status row, updating while the model streams
+- **Inline images** — images a tool returns (a `read` of a PNG, a `screenshot`) are drawn in the scrollback in kitty, Ghostty, iTerm2 and WezTerm
+- **Notifications** — a desktop notification (or a webhook) when a long turn finishes or a tool call needs approval while you are in another window
 - **Prompt editing** — history (Up/Down, Ctrl+R), multi-line input, Vim mode, Ctrl+O transcript, Ctrl+B to background a command, messages queued while the model works
 - **Cost tracking** — Built-in API cost calculation with `/cost` command for supported providers
 - **Interactive & single-shot modes** — Full-screen REPL with splash screen, prompt bar, and scrollback
@@ -198,6 +203,9 @@ Launches an interactive session with a streaming agent loop. Commands:
 | `/repomap` | Show the symbol map of the source files |
 | `/status` | Version, model, mode, settings files, rules, memory files, MCP, sandbox |
 | `/audit [N \| text]` | Recent tool calls from the audit log, with how each was decided |
+| `/changes [all \| N]` | Review the file changes of the last turn (N turns, the whole session) and revert hunks |
+| `/timeline` | This session turn by turn: tool calls, failures, edits, cost; Enter opens a turn |
+| `/search <words>` | Search every session's prompts and replies; pick a match to open it |
 | `/context` | Where the context window is going (`/context refresh` re-fetches model limits) |
 | `/todos` | The model's current task list |
 | `/hooks` | Configured hooks |
@@ -261,6 +269,51 @@ turn: `think` (4K tokens, only as an instruction such as "think about…"),
 Gemini 2.5+ `thinkingConfig`, and OpenAI o-series / GPT-5 `reasoning_effort`
 (low / medium / high by budget); other providers ignore it. Reasoning is shown
 as a dimmed `(thought)` block.
+
+**Reviewing changes.** `/changes` lists every file the last turn changed through
+the file tools (`/changes 3` for the last three turns, `/changes all` for the
+session) and shows each file's hunks against how it was before — side by side in
+terminals at least 140 columns wide, unified otherwise (`s` switches). `j`/`k`
+move between hunks, `n`/`p` between files, Space toggles a hunk, `r`/`a` revert
+or keep it, `R`/`A` the whole file, Enter applies and q/Esc leaves everything as
+it is. Reverted hunks get their old text back; a new file with every hunk
+reverted is deleted again. The next prompt tells the model which files you
+reverted, so it re-reads them before editing. Like `/rewind`, it only sees
+changes made with the file tools, not with `bash`.
+
+**Timeline and search.** `/timeline` shows one row per turn — time, tool calls
+(and how many failed), tokens and cost, the prompt. `t` unfolds each turn's tool
+calls, `f` cycles the filter (all turns, turns with tool calls, with failures,
+that edited files), Enter opens the transcript at that turn. `/search tokenizer
+bug` searches the prompts and replies of every session (SQLite FTS5; every word
+must appear, the last one may be a prefix); picking a match switches to that
+session and opens the transcript at the turn. `io session search <words>` does
+the same from the shell.
+
+**Live meter.** While a turn runs, the status row shows its tokens and cost so
+far — `↑12.3K ↓1.2K · $0.042` — counting each finished model call exactly and
+estimating the response still streaming (marked `~`). The last turn's figures
+stay until the next prompt.
+
+**Inline images.** When a tool returns an image, kitty and Ghostty (kitty
+graphics protocol, PNG) and iTerm2 and WezTerm (inline images, any format) draw
+it in the scrollback, at most 60 columns wide; other terminals, and tmux or
+screen, show `[image png 800×600]`. `IO_INLINE_IMAGES=0` turns this off,
+`=kitty` or `=iterm` forces a protocol.
+
+**Notifications.** A turn that takes at least `min_seconds` and ends while the
+terminal is not focused (terminals report focus; one that doesn't counts as
+unfocused), or a tool call waiting for approval while you are away, sends a
+desktop notification — `osascript` on macOS, `notify-send` on Linux, otherwise
+the terminal's own (OSC 9) and a bell — and, if set, POSTs
+`{"event", "title", "message", "seconds", "cwd"}` to a webhook:
+
+```toml
+[notifications]
+desktop = true
+webhook = "https://ntfy.sh/my-io-topic"   # optional
+min_seconds = 30
+```
 
 The TUI features a splash screen with centered logo and command reference,
 a fixed prompt bar at the bottom showing agent/model/provider and context usage,
@@ -364,6 +417,11 @@ keywords = true         # "think" / "think hard" / "ultrathink" raise it for one
 [security]
 redact_secrets = true   # hide credentials in tool output from the model and the logs
 audit_log = true        # every tool call in ~/.io/audit.jsonl (/audit)
+
+[notifications]
+desktop = true          # notify when a long turn ends or a call needs approval while you're away
+min_seconds = 30        # shorter turns never notify
+# webhook = "https://…" # also POST a JSON description of the event
 
 # Hooks and MCP servers are described in their own sections below.
 
@@ -695,6 +753,9 @@ io session delete <id>
 
 # Every session as a tree, forks under the session they came from
 io session tree
+
+# Full-text search over every session's prompts and replies
+io session search tokenizer bug [--limit 20]
 ```
 
 ## Architecture
@@ -719,7 +780,9 @@ io/
 │       ├── memory_cmd.rs        # `# note` quick-add and /memory
 │       ├── style_cmd.rs         # /output-style
 │       ├── statusline.rs        # the user's status-line command
-│       ├── session_cmd.rs       # /resume, /export, /branches + `session tree`, /undo, replay lines
+│       ├── session_cmd.rs       # /resume, /export, /branches + `session tree`, /undo, replay lines,
+│       │                        #   /timeline rows, /search hits and picker
+│       ├── notify.rs            # desktop / webhook notifications for long turns and approvals
 │       ├── info_cmd.rs          # /status /context /hooks /agents /todos /bug reports
 │       ├── doctor.rs            # `io doctor` / /doctor checks
 │       ├── git_prompts.rs       # /review /commit /pr prompts
@@ -738,7 +801,10 @@ io/
 │       ├── render.rs            # Terminal rendering: markdown, diffs, splash, prompt bar, scrollback
 │       ├── picker.rs            # Terminal interactive picker (arrow keys, viewport)
 │       ├── readline.rs          # Custom readline with slash commands
-│       ├── pager.rs             # Scrollable full-screen viewer (Ctrl+O transcript)
+│       ├── pager.rs             # Scrollable full-screen viewer (Ctrl+O transcript, opened at a turn)
+│       ├── review.rs            # /changes hunk review screen (side by side or unified)
+│       ├── timeline.rs          # /timeline: turns, tool calls, filters
+│       ├── inline_image.rs      # kitty / iTerm2 inline images, header dimensions
 │       └── theme.rs             # Interactive theme picker
 │
 ├── io-runtime/                  # Core engine (library crate)
@@ -755,6 +821,7 @@ io/
 │       ├── commands.rs          # Custom slash commands from .io/commands/*.md
 │       ├── repomap.rs           # Repo map: symbols per source file, ranked, within a budget
 │       ├── rewind.rs            # /rewind — restore files to an earlier point in the chat
+│       ├── review.rs            # /changes: changed files from snapshots, hunks, partial revert
 │       ├── hooks.rs             # Lifecycle hooks: shell commands around tool calls, prompts, sessions
 │       ├── settings.rs          # Layered settings.json (user/project/local/managed)
 │       ├── rules.rs             # allow/ask/deny rules: Bash(…), Read(…), Edit(…), WebFetch(domain:…)
@@ -769,7 +836,7 @@ io/
 │       ├── mcp/                 # MCP client: config + trust, stdio/HTTP/SSE transports, tools
 │       ├── config.rs            # Config/schema (TOML), KeyStore, provider config structs
 │       ├── types.rs             # Core data types — Session, Turn, ToolCallRecord, TurnUsage
-│       ├── memory.rs            # SQLite-backed session persistence (CRUD)
+│       ├── memory.rs            # SQLite-backed session persistence (CRUD) + FTS5 search index
 │       ├── sandbox.rs           # Permission checker (allow/deny/prompt modes) + working modes (plan/accept edits)
 │       ├── thinking.rs          # Extended thinking: per-turn budget, keywords, /think parsing
 │       ├── command_safety.rs    # Semantic command classifier (Safe/Caution/Destructive)
@@ -905,7 +972,7 @@ cargo build
 cargo run -- "your prompt"
 cargo run --
 
-# Run tests (665 unit tests + 81 integration tests; the MCP and LSP tests need `python3`)
+# Run tests (687 unit tests + 82 integration tests; the MCP and LSP tests need `python3`)
 cargo test
 
 # Add a new provider

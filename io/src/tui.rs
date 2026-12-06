@@ -444,6 +444,100 @@ pub async fn run_single_shot(prompt: &str, model_override: Option<&str>) -> anyh
 // ── Interactive REPL ───────────────────────────────────────────────────────────
 
 /// Show the tail of a resumed conversation in the scrollback.
+/// The `/changes` screen for `changes`; applies what the user chose and
+/// returns a summary. Reverted hunks are recorded in `revert_note` for the
+/// model.
+fn review_changes(
+    changes: &[io_runtime::review::FileChange],
+    theme: &io_tui::render::Theme,
+    revert_note: &mut Option<String>,
+) -> String {
+    use io_runtime::review::Outcome;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let shown = |p: &str| {
+        std::path::Path::new(p)
+            .strip_prefix(&cwd)
+            .map(|r| r.display().to_string())
+            .unwrap_or_else(|_| p.to_string())
+    };
+    let views: Vec<io_tui::review::FileView> = changes
+        .iter()
+        .map(|c| io_tui::review::FileView {
+            path: shown(&c.path),
+            status: match (&c.before, &c.after) {
+                (None, _) => "new file",
+                (_, None) => "deleted",
+                _ => "modified",
+            }
+            .to_string(),
+            hunks: c
+                .hunks()
+                .into_iter()
+                .map(|h| io_tui::review::HunkView {
+                    header: h.header(),
+                    lines: h.lines,
+                })
+                .collect(),
+        })
+        .collect();
+    let choices = match io_tui::review::show(&views, "Review changes", theme) {
+        Ok(Some(c)) => c,
+        Ok(None) => return "Review closed — nothing was changed.".to_string(),
+        Err(e) => return format!("error: {e}"),
+    };
+    let mut done = Vec::new();
+    let mut errors = Vec::new();
+    for (change, keep) in changes.iter().zip(&choices) {
+        // A deleted file has no text to put hunks back into; leave it.
+        if change.after.is_none() {
+            continue;
+        }
+        match io_runtime::review::apply(change, keep) {
+            Ok(Outcome::Unchanged) => {}
+            Ok(Outcome::Deleted) => done.push(format!("{} (removed again)", shown(&change.path))),
+            Ok(Outcome::Written { reverted, total }) => done.push(format!(
+                "{} ({reverted} of {total} hunks)",
+                shown(&change.path)
+            )),
+            Err(e) => errors.push(format!("{}: {e}", shown(&change.path))),
+        }
+    }
+    if done.is_empty() && errors.is_empty() {
+        return "Kept every change.".to_string();
+    }
+    if !done.is_empty() {
+        let note = format!(
+            "[Note from io: the user reviewed your file changes and reverted some of them: {}. \
+             Those parts of the files are back to how they were; read a file again before \
+             editing it.]",
+            done.join(", ")
+        );
+        *revert_note = Some(match revert_note.take() {
+            Some(prev) => format!("{prev}\n{note}"),
+            None => note,
+        });
+    }
+    let mut msg = if done.is_empty() {
+        String::new()
+    } else {
+        format!("Reverted: {}", done.join(", "))
+    };
+    if !errors.is_empty() {
+        if !msg.is_empty() {
+            msg.push_str(" · ");
+        }
+        msg.push_str(&format!("failed: {}", errors.join(", ")));
+    }
+    msg
+}
+
+/// The transcript in the pager, opened at `turn` (0-based).
+fn open_transcript_at(turns: &[io_runtime::types::Turn], turn: usize) {
+    let (lines, starts) = crate::session_cmd::transcript_with_starts(turns);
+    let top = starts.get(turn).copied().unwrap_or(0);
+    let _ = io_tui::pager::show_at(&lines, &format!("transcript · turn {}", turn + 1), top);
+}
+
 fn show_replay(
     turns: &[io_runtime::types::Turn],
     line_buf: &LineBuf,
@@ -519,6 +613,9 @@ pub async fn run_interactive(
     enter_tui()?;
 
     let mut last_input_tokens: u32 = 0;
+    // What /changes reverted, told to the model with the next prompt so it
+    // doesn't assume its edits are still there.
+    let mut revert_note: Option<String> = None;
     let mut is_splash = true;
     let mut history = crate::history::History::load();
     // Messages typed while the model was busy, in the order they were sent.
@@ -1448,6 +1545,134 @@ pub async fn run_interactive(
                 }
                 continue;
             }
+            _ if input == "/changes" || input.starts_with("/changes ") => {
+                let arg = input["/changes".len()..].trim();
+                let turns = agent.session_turns().await;
+                let (from, scope) = match arg {
+                    "all" => (0, "this session"),
+                    "" => (turns.len().saturating_sub(1), "the last turn"),
+                    n => match n.parse::<usize>() {
+                        Ok(n) if n >= 1 => (turns.len().saturating_sub(n), "the last turns"),
+                        _ => (usize::MAX, ""),
+                    },
+                };
+                let msg = if from == usize::MAX {
+                    "usage: /changes [all | N] — review the last turn's (or N turns', or all) file changes".to_string()
+                } else {
+                    let changes = io_runtime::review::changes_since(&turns, from);
+                    if changes.is_empty() {
+                        format!(
+                            "No file changes to review from {scope}. (Edits made with bash aren't tracked; /changes all covers the whole session.)"
+                        )
+                    } else {
+                        review_changes(&changes, &theme, &mut revert_note)
+                    }
+                };
+                let _ = crossterm::execute!(
+                    std::io::stdout(),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+                );
+                let _ = render_scroll_view(&line_buf.lock().unwrap(), 0, &theme, PROMPT_BAR_HEIGHT);
+                if !msg.is_empty() {
+                    let _ = notice(&line_buf, &theme, &msg);
+                }
+                if from_splash && !notice_shown() {
+                    is_splash = true;
+                }
+                continue;
+            }
+            "/timeline" => {
+                let turns = agent.session_turns().await;
+                let rows = crate::session_cmd::timeline_rows(&turns);
+                // Timeline → a turn's transcript → back to the timeline,
+                // until the user closes the timeline.
+                while let Ok(Some(turn)) = io_tui::timeline::show(&rows, "timeline") {
+                    open_transcript_at(&turns, turn);
+                }
+                let _ = crossterm::execute!(
+                    std::io::stdout(),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+                );
+                let _ = render_scroll_view(&line_buf.lock().unwrap(), 0, &theme, PROMPT_BAR_HEIGHT);
+                if from_splash && !notice_shown() {
+                    is_splash = true;
+                }
+                continue;
+            }
+            _ if input == "/search" || input.starts_with("/search ") => {
+                let query = input["/search".len()..].trim().to_string();
+                if query.is_empty() {
+                    let _ = notice(
+                        &line_buf,
+                        &theme,
+                        "usage: /search <words> — searches every session's prompts and replies",
+                    );
+                    if from_splash && !notice_shown() {
+                        is_splash = true;
+                    }
+                    continue;
+                }
+                let current = agent.session_id().await;
+                let picked = io_runtime::memory::SessionStore::new()
+                    .and_then(|store| crate::session_cmd::pick_search_hit(&store, &query));
+                let msg = match picked {
+                    Ok(Some((id, turn))) => {
+                        let switched = if id == current {
+                            Ok(false)
+                        } else {
+                            agent.end_session("resume").await;
+                            session_gate().store(false, std::sync::atomic::Ordering::SeqCst);
+                            match build_agent(SessionChoice::Existing(id), &current_agent, None)
+                                .await
+                            {
+                                Ok(new_agent) => {
+                                    agent = new_agent;
+                                    last_input_tokens = 0;
+                                    show_replay(&agent.session_turns().await, &line_buf, &theme)?;
+                                    is_splash = false;
+                                    Ok(true)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        };
+                        match switched {
+                            Ok(switched) => {
+                                open_transcript_at(&agent.session_turns().await, turn);
+                                let _ = crossterm::execute!(
+                                    std::io::stdout(),
+                                    crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+                                );
+                                let _ = render_scroll_view(
+                                    &line_buf.lock().unwrap(),
+                                    0,
+                                    &theme,
+                                    PROMPT_BAR_HEIGHT,
+                                );
+                                if switched {
+                                    format!(
+                                        "Switched to session {} (the match is in turn {})",
+                                        crate::session_cmd::short_id(id),
+                                        turn + 1
+                                    )
+                                } else {
+                                    String::new()
+                                }
+                            }
+                            Err(e) => format!("error: {e}"),
+                        }
+                    }
+                    Ok(None) => format!("No session mentions \"{query}\"."),
+                    Err(e) if e.is::<picker::Dismissed>() => String::new(),
+                    Err(e) => format!("error: {e}"),
+                };
+                if !msg.is_empty() {
+                    let _ = notice(&line_buf, &theme, &msg);
+                }
+                if from_splash && is_splash && !notice_shown() {
+                    is_splash = true;
+                }
+                continue;
+            }
             "/transcript" => {
                 let lines = crate::session_cmd::transcript_lines(&agent.session_turns().await);
                 let _ = io_tui::pager::show(&lines, "transcript");
@@ -1632,6 +1857,9 @@ pub async fn run_interactive(
         } else if let Some(expanded) = crate::git_prompts::expand(&input) {
             prompt = expanded;
         }
+        if let Some(note) = revert_note.take() {
+            prompt = format!("{note}\n\n{prompt}");
+        }
         let image_count = images.len();
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         agent.set_cancel(cancel_flag.clone());
@@ -1666,6 +1894,13 @@ pub async fn run_interactive(
         }
         push_line(&line_buf, String::new());
 
+        crate::stream::reset_meter();
+        let turn_started = std::time::Instant::now();
+        let notifications = io_runtime::config::Config::load()
+            .map(|c| c.notifications)
+            .unwrap_or_default();
+        let notifications_after = notifications.clone();
+        let mut turn_failed = false;
         let print_task = tokio::spawn(blink_and_print(
             token_rx,
             pending_perm.clone(),
@@ -1693,6 +1928,8 @@ pub async fn run_interactive(
             use crossterm::event;
             let mut typed = String::new();
             let mut queue: Vec<String> = Vec::new();
+            let mut meter_tick = std::time::Instant::now();
+            let mut meter_shown = String::new();
             // Show the typed text in the prompt bar without disturbing the
             // output being streamed above it: hold the terminal for the whole
             // redraw and put the cursor back afterwards.
@@ -1739,6 +1976,20 @@ pub async fn run_interactive(
                     if !pending.preview.is_empty() {
                         print!("\r\n");
                     }
+                    if !io_tui::render::terminal_focused() {
+                        let what = if pending.detail.is_empty() {
+                            pending.name.clone()
+                        } else {
+                            format!("{} {}", pending.name, pending.detail)
+                        };
+                        crate::notify::send(
+                            &notifications,
+                            crate::notify::Event::NeedsApproval,
+                            "io needs approval",
+                            &what.chars().take(120).collect::<String>(),
+                            turn_started.elapsed().as_secs(),
+                        );
+                    }
                     let dialog = permission_dialog(&pending);
                     let (reply, echo) = ask_permission(&dialog);
                     print!("  → {echo}\r\n");
@@ -1747,8 +1998,23 @@ pub async fn run_interactive(
                     continue;
                 }
 
+                // Keep the live token/cost meter current (at most twice a
+                // second, and only when it changed).
+                if meter_tick.elapsed() >= std::time::Duration::from_millis(500) {
+                    meter_tick = std::time::Instant::now();
+                    let now = io_tui::render::live_meter();
+                    if now != meter_shown {
+                        meter_shown = now;
+                        show(&typed, queue.len());
+                    }
+                }
+
                 if event::poll(std::time::Duration::from_millis(50)).unwrap_or(false) {
-                    match event::read() {
+                    let read = event::read();
+                    if let Ok(ev) = &read {
+                        io_tui::render::track_focus(ev);
+                    }
+                    match read {
                         Ok(crossterm::event::Event::Key(k))
                             if k.code == crossterm::event::KeyCode::Esc =>
                         {
@@ -1824,11 +2090,35 @@ pub async fn run_interactive(
             result = agent.run_turn_streaming_with_images(&prompt, images, token_tx) => {
                 if let Err(e) = result {
                     if !e.is::<io_runtime::Cancelled>() {
+                        turn_failed = true;
                         let _ = notice(&line_buf, &theme, &format!("error: {e}"));
                     }
                 }
             }
             _ = esc_rx => {}
+        }
+        // A long turn that ended while the user was elsewhere.
+        let took = turn_started.elapsed().as_secs();
+        if !cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+            && crate::notify::turn_worth_notifying(
+                &notifications_after,
+                took,
+                io_tui::render::terminal_focused(),
+            )
+        {
+            let (event, title) = if turn_failed {
+                (crate::notify::Event::TurnFailed, "io: the turn failed")
+            } else {
+                (crate::notify::Event::TurnFinished, "io is done")
+            };
+            let prompt_preview: String = input.chars().take(80).collect();
+            crate::notify::send(
+                &notifications_after,
+                event,
+                title,
+                &format!("{prompt_preview} — {}", crate::notify::duration_label(took)),
+                took,
+            );
         }
         streaming_done.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Ok((queued, unfinished)) = key_listener.await {

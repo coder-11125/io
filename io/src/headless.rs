@@ -127,6 +127,7 @@ pub fn event_json(event: &AgentEvent) -> Option<serde_json::Value> {
             name,
             output,
             success,
+            ..
         } => serde_json::json!({
             "type": "tool_result", "name": name, "output": output, "success": success
         }),
@@ -143,6 +144,8 @@ pub fn event_json(event: &AgentEvent) -> Option<serde_json::Value> {
         AgentEvent::AutoCompact { turns_compacted } => {
             serde_json::json!({"type": "auto_compact", "turns_compacted": turns_compacted})
         }
+        // The final `usage` event and the result carry the totals.
+        AgentEvent::Meter { .. } => return None,
     })
 }
 
@@ -263,6 +266,7 @@ mod tests {
             name: "bash".into(),
             output: "x".into(),
             success: false,
+            images: Vec::new(),
         })
         .unwrap();
         assert_eq!(

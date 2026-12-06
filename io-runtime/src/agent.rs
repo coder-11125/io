@@ -33,11 +33,13 @@ pub enum AgentEvent {
         name: String,
         input: serde_json::Value,
     },
-    /// A tool call finished.
+    /// A tool call finished. `images` are the images it returned (a `read`
+    /// of a picture, a `screenshot`), for display.
     ToolDone {
         name: String,
         output: String,
         success: bool,
+        images: Vec<crate::tools::ToolImage>,
     },
     /// The agent is waiting for the user to approve a tool call.
     /// Send the answer through `respond`; dropping it counts as a denial.
@@ -54,6 +56,18 @@ pub enum AgentEvent {
     },
     /// Emitted when the session was automatically compacted after a turn.
     AutoCompact { turns_compacted: usize },
+    /// Running totals for the turn so far, after each model call: what has
+    /// been billed (uncached input, output, cache traffic), its cost when the
+    /// model's price is known, and the output price per 1K tokens so a live
+    /// meter can estimate the response still streaming.
+    Meter {
+        input_tokens: u32,
+        output_tokens: u32,
+        cache_read_tokens: u32,
+        cache_write_tokens: u32,
+        cost: Option<f64>,
+        output_cost_per_1k: Option<f64>,
+    },
 }
 
 /// Blocking permission prompt used by the non-streaming `run_turn` path
@@ -701,6 +715,30 @@ impl Agent {
                 }
             };
 
+            if let (Some(tx), true) = (token_tx, tally.any()) {
+                let pricing = self.pricing_override.clone().or_else(|| {
+                    crate::pricing::get_pricing_for_model(self.provider_id, &self.model_id)
+                });
+                let cost = TurnUsage::new(tally.input_tokens, tally.output_tokens)
+                    .with_cache(tally.cache_read_tokens, tally.cache_write_tokens)
+                    .with_cost(
+                        self.provider_id,
+                        &self.model_id,
+                        self.pricing_override.clone(),
+                    )
+                    .cost;
+                let _ = tx
+                    .send(AgentEvent::Meter {
+                        input_tokens: tally.input_tokens,
+                        output_tokens: tally.output_tokens,
+                        cache_read_tokens: tally.cache_read_tokens,
+                        cache_write_tokens: tally.cache_write_tokens,
+                        cost,
+                        output_cost_per_1k: pricing.map(|p| p.output_cost_per_1k),
+                    })
+                    .await;
+            }
+
             if !iter_text.is_empty() {
                 if !all_text.is_empty() {
                     all_text.push('\n');
@@ -1056,9 +1094,13 @@ impl Agent {
         token_tx: Option<&tokio::sync::mpsc::Sender<AgentEvent>>,
         sink: &mut Sink<'_>,
     ) {
+        let mut shown_images = Vec::new();
         let (mut output, success, snapshot) = match g.verdict {
             Ok(pre_context) => {
                 let run = self.execute_tool(&g.name, &g.input).await;
+                if token_tx.is_some() {
+                    shown_images = run.images.clone();
+                }
                 sink.images
                     .extend(run.images.into_iter().map(|i| ContentBlock::Image {
                         media_type: i.media_type,
@@ -1100,6 +1142,7 @@ impl Agent {
                     name: g.name.clone(),
                     output: output.clone(),
                     success,
+                    images: shown_images,
                 })
                 .await;
         }

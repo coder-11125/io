@@ -163,6 +163,67 @@ pub fn tree_lines(sessions: &[SessionSummary], current: Option<SessionId>) -> Ve
         .collect()
 }
 
+/// A search hit's snippet with the matched words marked: «word» for plain
+/// text, bold when `ansi`.
+pub fn mark_snippet(snippet: &str, ansi: bool) -> String {
+    let (open, close) = if ansi {
+        ("\x1b[1m", "\x1b[22m")
+    } else {
+        ("«", "»")
+    };
+    snippet.replace('\u{1}', open).replace('\u{2}', close)
+}
+
+/// One line per search hit: session, turn, who said it, when, and the text
+/// around the match.
+pub fn search_line(hit: &io_runtime::memory::SearchHit, ansi: bool) -> String {
+    format!(
+        "{}  {}  turn {} ({})  {}  {}",
+        short_id(hit.session_id),
+        short_time(&hit.updated_at),
+        hit.turn + 1,
+        if hit.role == "user" { "you" } else { "reply" },
+        hit.title(),
+        mark_snippet(&hit.snippet, ansi)
+    )
+}
+
+/// `/search <text>`: pick one of the matching turns. `Ok(None)` when nothing
+/// matches; backing out is a [`picker::Dismissed`] error. Returns the session
+/// and the (0-based) turn.
+pub fn pick_search_hit(
+    store: &SessionStore,
+    query: &str,
+) -> anyhow::Result<Option<(SessionId, usize)>> {
+    let hits = store.search(query, 50)?;
+    if hits.is_empty() {
+        return Ok(None);
+    }
+    let labels: Vec<(String, String)> = hits
+        .iter()
+        .map(|h| {
+            (
+                mark_snippet(&h.snippet, false),
+                format!(
+                    "{} · turn {} ({}) · {} · {}",
+                    h.title(),
+                    h.turn + 1,
+                    if h.role == "user" { "you" } else { "reply" },
+                    short_time(&h.updated_at),
+                    short_id(h.session_id)
+                ),
+            )
+        })
+        .collect();
+    let items: Vec<(&str, &str)> = labels
+        .iter()
+        .map(|(l, h)| (l.as_str(), h.as_str()))
+        .collect();
+    println!();
+    let i = picker::pick_with_hint(&items, Some(0))?;
+    Ok(Some((hits[i].session_id, hits[i].turn)))
+}
+
 /// `/branches`: pick a session from the fork tree `current` belongs to.
 /// `Ok(None)` when it has no forks (nothing to choose); backing out is a
 /// [`picker::Dismissed`] error.
@@ -288,12 +349,19 @@ fn slug(name: &str) -> String {
 /// Every turn in full — prompts, each tool call with its (trimmed) result, and
 /// replies — for the Ctrl+O transcript view.
 pub fn transcript_lines(turns: &[Turn]) -> Vec<String> {
+    transcript_with_starts(turns).0
+}
+
+/// [`transcript_lines`], and the line each turn starts on.
+pub fn transcript_with_starts(turns: &[Turn]) -> (Vec<String>, Vec<usize>) {
     const MAX_RESULT_LINES: usize = 25;
     let mut lines = Vec::new();
+    let mut starts = Vec::with_capacity(turns.len());
     if turns.is_empty() {
         lines.push("  (nothing has been said yet)".to_string());
     }
     for (i, turn) in turns.iter().enumerate() {
+        starts.push(lines.len());
         lines.push(format!("── turn {} ─────────────────────────────", i + 1));
         for (n, l) in turn.user_message.lines().enumerate() {
             lines.push(if n == 0 {
@@ -324,7 +392,77 @@ pub fn transcript_lines(turns: &[Turn]) -> Vec<String> {
         }
         lines.push(String::new());
     }
-    lines
+    (lines, starts)
+}
+
+/// "1.2K" for token counts.
+fn compact_count(n: u32) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1000 {
+        format!("{:.1}K", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+/// `/timeline` rows: one per turn, with its tool calls.
+pub fn timeline_rows(turns: &[Turn]) -> Vec<io_tui::timeline::Row> {
+    let today = chrono::Local::now().date_naive();
+    turns
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let local = t.timestamp.with_timezone(&chrono::Local);
+            let time = if local.date_naive() == today {
+                local.format("%H:%M").to_string()
+            } else {
+                local.format("%b %d %H:%M").to_string()
+            };
+            let prompt = undo_seed(&t.user_message)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let cost = match &t.usage {
+                Some(u) => {
+                    let tokens = compact_count(
+                        u.input_tokens
+                            + u.cache_read_tokens
+                            + u.cache_write_tokens
+                            + u.output_tokens,
+                    );
+                    match u.cost {
+                        Some(c) => format!("{tokens} ${c:.3}"),
+                        None => tokens,
+                    }
+                }
+                None => String::new(),
+            };
+            let tools = t
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    let detail = io_tui::render::tool_detail(&c.tool_name, &c.input);
+                    io_tui::timeline::ToolLine {
+                        ok: c.success,
+                        edit: c.success && io_runtime::sandbox::is_file_write_tool(&c.tool_name),
+                        text: if detail.is_empty() {
+                            c.tool_name.clone()
+                        } else {
+                            format!("{}  {}", c.tool_name, detail.replace('\n', " "))
+                        },
+                    }
+                })
+                .collect();
+            io_tui::timeline::Row {
+                turn: i,
+                time,
+                prompt,
+                cost,
+                tools,
+            }
+        })
+        .collect()
 }
 
 /// Scrollback lines that show the last turns of a resumed conversation.
@@ -379,6 +517,62 @@ mod tests {
                 .collect(),
             usage: None,
         }
+    }
+
+    #[test]
+    fn transcript_starts_point_at_each_turn_header() {
+        let turns = vec![turn("one", "r1", 2), turn("two", "r2", 0)];
+        let (lines, starts) = transcript_with_starts(&turns);
+        assert_eq!(starts.len(), 2);
+        assert!(lines[starts[0]].starts_with("── turn 1"));
+        assert!(lines[starts[1]].starts_with("── turn 2"));
+        assert_eq!(lines, transcript_lines(&turns));
+    }
+
+    #[test]
+    fn timeline_rows_carry_prompts_tools_and_costs() {
+        let mut t = turn("fix\nthe   bug\n\n<file path=\"a\">x</file>", "ok", 1);
+        t.tool_calls[0].tool_name = "edit".into();
+        t.tool_calls[0].input = serde_json::json!({"path": "src/a.rs"});
+        t.usage = Some(io_runtime::types::TurnUsage {
+            input_tokens: 1200,
+            output_tokens: 300,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost: Some(0.0123),
+        });
+        let mut failed = turn("run it", "no", 1);
+        failed.tool_calls[0].success = false;
+        let rows = timeline_rows(&[t, failed]);
+        assert_eq!(rows[0].prompt, "fix the bug");
+        assert_eq!(rows[0].cost, "1.5K $0.012");
+        assert!(rows[0].tools[0].edit && rows[0].tools[0].text.starts_with("edit"));
+        assert!(!rows[1].tools[0].ok && !rows[1].tools[0].edit);
+        assert_eq!(rows[1].cost, "");
+        assert_eq!(rows[1].turn, 1);
+    }
+
+    #[test]
+    fn search_hits_mark_their_matches() {
+        let hit = io_runtime::memory::SearchHit {
+            session_id: SessionId::new(),
+            turn: 2,
+            role: "assistant".into(),
+            snippet: "the \u{1}tokenizer\u{2} is fine".into(),
+            updated_at: "2025-01-05T14:03:22+00:00".into(),
+            session_name: Some("parser".into()),
+            first_message: None,
+        };
+        assert_eq!(mark_snippet(&hit.snippet, false), "the «tokenizer» is fine");
+        assert_eq!(
+            mark_snippet(&hit.snippet, true),
+            "the \x1b[1mtokenizer\x1b[22m is fine"
+        );
+        let line = search_line(&hit, false);
+        assert!(
+            line.contains("turn 3 (reply)  parser  the «tokenizer» is fine"),
+            "{line}"
+        );
     }
 
     #[test]

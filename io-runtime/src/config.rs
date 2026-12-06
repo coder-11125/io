@@ -22,6 +22,9 @@ pub struct Config {
     /// Secret redaction and the audit log.
     #[serde(default)]
     pub security: SecurityConfig,
+    /// Desktop / webhook notifications for long turns and approvals.
+    #[serde(default)]
+    pub notifications: NotificationsConfig,
 }
 
 fn default_theme() -> String {
@@ -750,6 +753,35 @@ impl Default for SecurityConfig {
     }
 }
 
+/// `[notifications]`: tell the user when a long turn ends or a tool call
+/// waits for approval while the terminal isn't focused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationsConfig {
+    /// A desktop notification (osascript / notify-send, else the terminal's).
+    #[serde(default = "default_true")]
+    pub desktop: bool,
+    /// A URL to POST a JSON description of the event to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<String>,
+    /// Turns shorter than this never notify.
+    #[serde(default = "default_notify_seconds")]
+    pub min_seconds: u64,
+}
+
+fn default_notify_seconds() -> u64 {
+    30
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            desktop: true,
+            webhook: None,
+            min_seconds: default_notify_seconds(),
+        }
+    }
+}
+
 impl SecurityConfig {
     /// Make these settings take effect for the whole process.
     pub fn apply(&self) {
@@ -801,6 +833,7 @@ impl Default for Config {
             hooks: crate::hooks::HooksConfig::default(),
             thinking: ThinkingConfig::default(),
             security: SecurityConfig::default(),
+            notifications: NotificationsConfig::default(),
         }
     }
 }

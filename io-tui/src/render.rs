@@ -30,6 +30,41 @@ pub fn set_custom_status(text: &str) {
     }
 }
 
+/// The live token/cost meter of the current (or last) turn, shown at the
+/// right of the status row.
+static LIVE_METER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn set_live_meter(text: &str) {
+    if let Ok(mut m) = LIVE_METER.lock() {
+        *m = sanitize_status(text);
+    }
+}
+
+pub fn live_meter() -> String {
+    LIVE_METER.lock().map(|m| m.clone()).unwrap_or_default()
+}
+
+/// Whether the terminal window has focus, from focus events: 0 = never
+/// reported, 1 = focused, 2 = not.
+static FOCUS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Note a focus event; call with every event an input loop reads.
+pub fn track_focus(ev: &crossterm::event::Event) {
+    use crossterm::event::Event;
+    let v = match ev {
+        Event::FocusGained => 1,
+        Event::FocusLost => 2,
+        _ => return,
+    };
+    FOCUS.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True only when the terminal said it has focus (a terminal that never
+/// reports focus counts as unfocused).
+pub fn terminal_focused() -> bool {
+    FOCUS.load(std::sync::atomic::Ordering::Relaxed) == 1
+}
+
 fn custom_status() -> String {
     CUSTOM_STATUS.lock().map(|t| t.clone()).unwrap_or_default()
 }
@@ -351,6 +386,7 @@ pub fn enter_tui() -> std::io::Result<()> {
         std::io::stdout(),
         crossterm::terminal::EnterAlternateScreen,
         crossterm::event::EnableMouseCapture,
+        crossterm::event::EnableFocusChange,
         crossterm::cursor::Hide,
     )?;
     // Terminals with the kitty keyboard protocol can tell Shift+Enter from
@@ -400,6 +436,7 @@ pub fn exit_tui() -> std::io::Result<()> {
         std::io::stdout(),
         crossterm::cursor::Show,
         crossterm::event::DisableMouseCapture,
+        crossterm::event::DisableFocusChange,
         crossterm::terminal::LeaveAlternateScreen,
     )?;
     crossterm::terminal::disable_raw_mode()
@@ -567,7 +604,8 @@ pub fn draw_prompt_bar(
     let hint = "/commands";
     let ctx = format_context_info(input_tokens, context_window);
     let badge = status_badge();
-    let right = [badge.as_str(), ctx.as_str(), hint]
+    let meter = live_meter();
+    let right = [badge.as_str(), meter.as_str(), ctx.as_str(), hint]
         .iter()
         .filter(|part| !part.is_empty())
         .cloned()

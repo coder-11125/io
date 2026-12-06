@@ -52,7 +52,9 @@ io/
 │       ├── style_cmd.rs       # /output-style
 │       ├── statusline.rs      # the user's statusLine command
 │       ├── session_cmd.rs     # /resume picker, short ids, export names, replay + transcript lines,
-│       │                      #   fork tree (/branches, `io session tree`), undo_seed (/undo)
+│       │                      #   fork tree (/branches, `io session tree`), undo_seed (/undo),
+│       │                      #   /timeline rows, /search hits + picker, transcript turn starts
+│       ├── notify.rs          # [notifications]: desktop / webhook on long turns and approvals
 │       ├── info_cmd.rs        # /status /context /hooks /agents /todos /bug /terminal-setup reports
 │       ├── doctor.rs          # `io doctor` / /doctor
 │       ├── git_prompts.rs     # /review /commit /pr → prompts
@@ -71,7 +73,10 @@ io/
 │       ├── render.rs          # Terminal rendering: markdown, diffs, tool calls, status line
 │       ├── picker.rs          # Terminal interactive picker (typed Dismissed errors)
 │       ├── readline.rs        # Custom readline with slash commands
-│       ├── pager.rs           # Scrollable full-screen viewer (Ctrl+O)
+│       ├── pager.rs           # Scrollable full-screen viewer (Ctrl+O; show_at opens at a line)
+│       ├── review.rs          # /changes hunk review screen (side by side ≥ 140 cols, else unified)
+│       ├── timeline.rs        # /timeline: one row per turn, tool calls, filters
+│       ├── inline_image.rs    # kitty / iTerm2 inline images, terminal detection, header dimensions
 │       ├── popup.rs           # Centered scrollable popup over a greyed splash (read-only slash commands)
 │       └── theme.rs           # Interactive theme picker
 ├── io-runtime/                # Core engine (library crate)
@@ -89,6 +94,7 @@ io/
 │       ├── commands.rs        # Custom slash commands: discovery, $ARGUMENTS/$1..$9 expansion
 │       ├── repomap.rs         # Repo map: regex symbol extraction, ranking, budget, cache
 │       ├── rewind.rs          # /rewind — restore files to an earlier point in the chat
+│       ├── review.rs          # /changes — changed files from snapshots, hunks (similar), partial revert
 │       ├── hooks.rs           # Lifecycle hooks: user shell commands around tool calls, prompts, turns
 │       ├── mcp/               # MCP client: config.rs (files, trust), transport.rs (stdio/HTTP/SSE JSON-RPC),
 │       │                      #   sse.rs, client.rs (McpClient), tool.rs (McpTool), mod.rs (McpManager)
@@ -105,7 +111,7 @@ io/
 │       ├── config.rs          # Configuration schema, loading, provider lookups
 │       ├── pricing.rs         # Per-model cost tables
 │       ├── types.rs           # Core data types (Session, Turn, etc.)
-│       ├── memory.rs          # SQLite-backed session persistence
+│       ├── memory.rs          # SQLite-backed session persistence + FTS5 search index
 │       ├── sandbox.rs         # Permission checking system + working modes (InteractionMode)
 │       ├── thinking.rs        # Extended thinking: per-turn budget, keyword tiers, /think parsing
 │       ├── command_safety.rs  # Semantic command classifier (Safe/Caution/Destructive)
@@ -705,6 +711,54 @@ in `permissions::apply`, `--append-system-prompt`, `--permission-mode`
 `Agent::hit_iteration_limit` feeds the `error_max_turns` subtype). An open,
 silent stdin is abandoned after 3 s when a prompt argument exists.
 
+**Review, timeline, search, meter, images, notifications** (TUI and workflow):
+- `/changes [all|N]` (`review.rs` in io-runtime and io-tui, `tui.rs::review_changes`):
+  `review::changes_since(turns, from)` takes, per path, the *first* successful
+  `FILE_WRITE_TOOLS` snapshot in the range as "before" and the disk as "after"
+  (unchanged files dropped). `hunks` = `similar` grouped ops with 3 lines of
+  context; `apply_choices` walks the ops again and keeps new or old text per
+  hunk (ops are owned by hunk via their start positions), so line endings stay
+  as they were. `apply` writes, or deletes a created file whose hunks were all
+  reverted; files deleted since are left alone. The screen only returns
+  `Vec<Vec<bool>>`. Reverted files go into `revert_note`, prepended to the next
+  prompt so the model re-reads them (read-before-edit would refuse anyway).
+- `/timeline` (`io_tui::timeline`, `session_cmd::timeline_rows`): rows with time,
+  prompt (`undo_seed`, one line), tokens/cost, tool lines (`tool_detail`, `edit` =
+  successful file write); `lines(rows, filter, expand)` and `step` are pure.
+  Enter → `tui.rs::open_transcript_at` → `pager::show_at` at
+  `transcript_with_starts`' line for the turn, then back to the timeline.
+- Search (`memory.rs`): FTS5 table `turns_fts(session_id, turn, role, text)`
+  (unicode61, diacritics removed) plus `fts_state(session_id, indexed,
+  last_turn)`. `save_session` writes the blob and indexes in one transaction:
+  turns after `indexed` are appended unless the turn at `indexed-1` has a
+  different id (rewind / undo / compaction), which re-indexes the session.
+  Inlined `<file …>` blocks are not indexed. `initialize_db` backfills sessions
+  missing from `fts_state` (older databases). `search` quotes every word (FTS
+  syntax is plain text), the last as a prefix, ranks by `bm25`, and returns
+  `snippet()`s with matches between `\u{1}`/`\u{2}` (`session_cmd::mark_snippet`).
+  `/search` picks a hit, switches session like `/resume` if needed, opens the
+  transcript at the turn; `io session search` prints `search_line`s.
+- Live meter: `AgentEvent::Meter` after each streamed model call carries the
+  turn's running billed totals, their cost and the output price per 1K.
+  `stream.rs` keeps a process-wide `LiveMeter` (reset per turn), adds a
+  chars/4 estimate for text and reasoning streamed since, and publishes
+  `LiveMeter::label()` via `render::set_live_meter`; `draw_prompt_bar` shows it
+  before the context info and the key listener redraws at most every 500 ms
+  when it changed. Headless drops `Meter`.
+- Inline images: `AgentEvent::ToolDone.images` (streaming only) →
+  `inline_image::show`: kitty protocol (PNG, 4096-byte chunks, `q=2`, `c=` cols)
+  for kitty/Ghostty, OSC 1337 for iTerm2/WezTerm, nothing under tmux/screen;
+  `IO_INLINE_IMAGES=0|kitty|iterm`. Width ≈ px/10 cells, ≤ 60 and the terminal.
+  The scrollback keeps a `[image png W×H]` line.
+- Notifications (`io/src/notify.rs`, `[notifications] desktop, webhook,
+  min_seconds = 30`): `enter_tui` enables focus reporting and every input loop
+  calls `render::track_focus`; `terminal_focused()` is true only after a
+  FocusGained. A turn ≥ `min_seconds` that wasn't cancelled and ends unfocused
+  notifies (`turn_finished` / `turn_failed`), as does a permission prompt while
+  unfocused (`needs_approval`). Desktop = `osascript` (text as argv, never in
+  the script) / `notify-send`, else OSC 9 + bell; the webhook is a JSON POST
+  spawned on the runtime with a 10 s timeout, failures only logged.
+
 **Sessions** (`session_cmd.rs`, `memory.rs`): `SessionMetadata.name` (optional,
 `/rename`); `list_sessions` reads title / turn count / model with SQLite JSON
 functions. `/resume` picks a session, replays its last turns into the
@@ -1096,6 +1150,11 @@ keywords = true               # think / think hard / ultrathink raise it for one
 redact_secrets = true         # hide credentials in tool output (model, session DB, audit log)
 audit_log = true              # every tool call in ~/.io/audit.jsonl (/audit)
 
+[notifications]
+desktop = true                # long turn finished / approval needed while unfocused
+min_seconds = 30              # shorter turns never notify
+# webhook = "https://…"       # also POST {"event","title","message","seconds","cwd"}
+
 [permissions]
 default = "agent"   # "allow" | "agent" | "prompt" | "deny"
 allowed_commands = []
@@ -1186,12 +1245,12 @@ struct Cli {
   `permissions.denied_commands`, `thinking.enabled`, `thinking.budget_tokens`,
   `thinking.keywords`, `theme`
 - `io mcp {add|list|get|remove}` - MCP server management (see **MCP** above)
-- `io session {list|show|rename|export|fork|delete|tree}` - ids may be unique prefixes; `tree` draws forks under their parents
+- `io session {list|show|rename|export|fork|delete|tree|search}` - ids may be unique prefixes; `tree` draws forks under their parents; `search <words> [--limit N]` is the FTS search
 - `io doctor` (exit 1 on a failed check), `io update [--install]`, `io completions <shell>`, `io logout [provider]`
 - Flags: `-p/--print`, `--output-format`, `--max-turns`, `--allowedTools`, `--disallowedTools`, `--append-system-prompt`, `--permission-mode`, `-r/--resume`, `--add-dir`, `--worktree [name]`
 - `io init` - Initialize project-level config
 
-**TUI slash commands**: `/help`, `/new`, `/agent`, `/connect`, `/model`, `/theme`, `/cost`, `/compact`, `/mcp` (`/mcp reconnect`), `/resume`, `/clear`, `/rename`, `/fork`, `/export`, `/status`, `/context` (`/context refresh` = the old catalog lookup), `/todos`, `/hooks`, `/agents`, `/permissions`, `/add-dir`, `/memory`, `/init`, `/output-style`, `/review`, `/commit`, `/pr`, `/doctor`, `/vim`, `/logout`, `/usage`, `/terminal-setup`, `/bug`, `/audit [N|text]`, `/rewind` (also triggered by pressing Esc twice within 500 ms at the idle prompt), `/undo`, `/pin [n]`, `/compact [N]`, `/branches`, `/repomap`, custom `/<name>` commands, `/plan` (toggle plan mode), `/think [on|off|low|medium|high|<tokens>]` (persists to `[thinking]`), `/exit` (also `/quit`, `/q`).
+**TUI slash commands**: `/help`, `/new`, `/agent`, `/connect`, `/model`, `/theme`, `/cost`, `/compact`, `/mcp` (`/mcp reconnect`), `/resume`, `/clear`, `/rename`, `/fork`, `/export`, `/status`, `/context` (`/context refresh` = the old catalog lookup), `/todos`, `/hooks`, `/agents`, `/permissions`, `/add-dir`, `/memory`, `/init`, `/output-style`, `/review`, `/commit`, `/pr`, `/doctor`, `/vim`, `/logout`, `/usage`, `/terminal-setup`, `/bug`, `/audit [N|text]`, `/changes [all|N]`, `/timeline`, `/search <words>`, `/rewind` (also triggered by pressing Esc twice within 500 ms at the idle prompt), `/undo`, `/pin [n]`, `/compact [N]`, `/branches`, `/repomap`, custom `/<name>` commands, `/plan` (toggle plan mode), `/think [on|off|low|medium|high|<tokens>]` (persists to `[thinking]`), `/exit` (also `/quit`, `/q`).
 **Command output.** Results go through the scrollback (`line_buf`) via
 `tui.rs::notice` / `print_info_lines` — never straight onto the rows above the
 prompt bar, because `draw_prompt_bar` clears everything from `MAX_INPUT_LINES + 2`
@@ -1262,8 +1321,9 @@ The interactive REPL uses an alternate-screen TUI with:
 - **Scrollback**: Mouse scroll-wheel navigates session history; any key returns to live.
 - **File completion popup**: `@` triggers filesystem completion with keyboard navigation.
 - **Slash command popup**: `/` triggers filtered command completion in a bordered box.
-- **Streaming**: Events (`Text`, `Thinking`, `ToolStart`, `ToolDone`, `Usage`) stream
-  token-by-token with a cursor indicator. Syntax-colored diffs for write/edit tools.
+- **Streaming**: Events (`Text`, `Thinking`, `ToolStart`, `ToolDone` (with any images),
+  `Meter`, `Usage`) stream token-by-token with a cursor indicator; `Meter` drives the
+  live token/cost figure in the status row. Syntax-colored diffs for write/edit tools.
 - **Resize handling**: Prompt bar and scroll region re-flow on terminal resize.
 
 ### Terminal UI Components
@@ -1331,9 +1391,9 @@ Message history is built inline in `Agent::run_turn_inner`:
 
 ## Testing
 
-The project has 665 unit tests (548 in `io-runtime`, 90 in `io`, 20 in `io-tui`, 7 in
-`io-agents`) plus 81 integration tests (14 in `io-runtime/tests/mcp.rs`, described below, 4 in
-`io-runtime/tests/lsp.rs` against a mock language server, and 63 in
+The project has 687 unit tests (553 in `io-runtime`, 97 in `io`, 30 in `io-tui`, 7 in
+`io-agents`) plus 82 integration tests (14 in `io-runtime/tests/mcp.rs`, described below, 4 in
+`io-runtime/tests/lsp.rs` against a mock language server, and 64 in
 `io-runtime/tests/agent_loop.rs` — full agent-loop runs
 against a scripted mock provider, covering tool execution, permission
 prompting/denial, streaming events, usage tracking, session resumption,
@@ -1409,6 +1469,8 @@ Run with `cargo test`.
 | `settings.rs` (profiles, domains), `io/src/info_cmd.rs` (audit) | profile → rule mapping and trust, enforcement by the checker; allowedDomains merging; `/audit` limits, filters, empty/missing log |
 | `agent_loop.rs` (safety) | secrets hidden from the model and the saved session; audit entries with allowed/denied decisions |
 | `agent_loop.rs` (agents & context) | fork parent recorded, compaction keeping pinned + recent turns, undo restoring a file, parallel read-only sub-agents, refusal of a parallel mutating sub-agent |
+| `memory.rs` (search), `review.rs`, `io-tui/src/{review,timeline,inline_image}.rs` | FTS hits across sessions, prefix/all-words queries, FTS syntax as text, inlined files unindexed, re-index after removed turns, delete cleanup, backfill of old databases; hunk splitting/context/headers, per-hunk keep/revert, CRLF, first-snapshot-in-range, created-file deletion; side-by-side pairing, selection/revert marks, moving across files; timeline filters, folding, movement; protocol detection (tmux, override), PNG/GIF/JPEG dimensions, kitty chunking, iTerm sequence, widths |
+| `io/src/{session_cmd,stream,notify}.rs`, `agent_loop.rs` (meter) | transcript turn starts, timeline rows (prompt, cost, edits, failures), snippet marks and search lines; meter labels with and without estimate/price; notify thresholds, labels, payload, argv-only desktop command; a `Meter` per model call with running totals and `ToolDone` carrying a tool's image |
 
 ### CI
 

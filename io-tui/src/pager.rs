@@ -1,4 +1,6 @@
-//! A full-screen scrollable viewer, used for the Ctrl+O transcript.
+//! A full-screen scrollable viewer, used for the Ctrl+O transcript, the
+//! audit log, the repo map, and the transcript opened at a turn from
+//! `/timeline` or `/search`.
 
 use crossterm::{
     cursor,
@@ -26,8 +28,14 @@ pub fn visible(lines: &[String], top: usize, height: usize, width: usize) -> Vec
 
 /// Show `lines` until the user closes the viewer. Expects raw mode and the
 /// alternate screen (the REPL's normal state); the caller redraws afterwards.
+/// Starts at the end: the latest activity.
 pub fn show(lines: &[String], title: &str) -> std::io::Result<()> {
-    let mut top = usize::MAX; // start at the end: the latest activity
+    show_at(lines, title, usize::MAX)
+}
+
+/// [`show`], starting with line `top` at the top of the screen.
+pub fn show_at(lines: &[String], title: &str, top: usize) -> std::io::Result<()> {
+    let mut top = top;
     loop {
         let (w, h) = terminal::size()?;
         let (w, h) = (w as usize, h as usize);
