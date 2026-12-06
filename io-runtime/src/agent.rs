@@ -255,12 +255,18 @@ impl Agent {
     }
 
     /// Copy the current session under a new id and return it, leaving this
-    /// one untouched, so the conversation can branch.
+    /// one untouched, so the conversation can branch. The copy records where
+    /// it came from (`metadata.parent`, `metadata.forked_at`) for the session
+    /// tree; the original is saved too, so the tree always has its root.
     pub async fn fork_session(&self) -> anyhow::Result<SessionId> {
-        let mut copy = self.session.lock().await.clone();
+        let original = self.session.lock().await.clone();
+        let mut copy = original.clone();
         copy.id = SessionId::new();
         copy.updated_at = chrono::Utc::now();
         copy.metadata.name = copy.metadata.name.as_ref().map(|n| format!("{n} (fork)"));
+        copy.metadata.parent = Some(original.id);
+        copy.metadata.forked_at = Some(original.turns.len());
+        self.memory.save_session(&original).await?;
         self.memory.save_session(&copy).await?;
         Ok(copy.id)
     }
@@ -851,7 +857,7 @@ impl Agent {
         if self.auto_compact && tally.last_context_tokens > 0 {
             let threshold = (self.context_window() as f64 * 0.8) as u32;
             if tally.last_context_tokens >= threshold {
-                match self.compact_for("auto").await {
+                match self.compact_for("auto", 0).await {
                     Ok(r) if r.turns_compacted > 0 => match token_tx {
                         Some(tx) => {
                             let _ = tx
@@ -997,15 +1003,20 @@ impl Agent {
                 }
                 match reply {
                     PermissionReply::AllowOnce => Ok(()),
+                    PermissionReply::AllowSession if name == "spawn_agent" => {
+                        // Per-agent-id approval: "always" approves only the
+                        // agent roles this call asked for.
+                        for id in crate::sandbox::spawn_agent_ids(input) {
+                            self.permissions.allow_for_session(name, Some(&id));
+                        }
+                        Ok(())
+                    }
                     PermissionReply::AllowSession => {
                         let command = if name == "bash" {
                             input.get("command").and_then(|v| v.as_str())
                         } else if is_file_write_tool(name) {
                             // Per-path approval: "always" for file writes approves only this path
                             input.get("path").and_then(|v| v.as_str())
-                        } else if name == "spawn_agent" {
-                            // Per-agent-id approval: "always" approves only this agent role
-                            input.get("agent_id").and_then(|v| v.as_str())
                         } else {
                             None
                         };
@@ -1124,13 +1135,41 @@ impl Agent {
     }
 
     pub async fn compact(&self) -> anyhow::Result<crate::compact::CompactResult> {
-        self.compact_for("manual").await
+        self.compact_for("manual", 0).await
+    }
+
+    /// Like [`compact`](Self::compact), leaving the last `keep_recent` turns
+    /// out of the summary (`/compact N`). Pinned turns are always kept.
+    pub async fn compact_keeping(
+        &self,
+        keep_recent: usize,
+    ) -> anyhow::Result<crate::compact::CompactResult> {
+        self.compact_for("manual", keep_recent).await
+    }
+
+    /// Pin or unpin the turn at `index` (0-based) so compaction keeps it word
+    /// for word. Returns whether it is now pinned.
+    pub async fn toggle_pin(&self, index: usize) -> anyhow::Result<bool> {
+        let (pinned, snapshot) = {
+            let mut s = self.session.lock().await;
+            let turns = s.turns.len();
+            let pinned = s.toggle_pin(index).ok_or_else(|| {
+                anyhow::anyhow!("there is no turn {} — the session has {turns}", index + 1)
+            })?;
+            (pinned, s.clone())
+        };
+        self.memory.save_session(&snapshot).await?;
+        Ok(pinned)
     }
 
     /// Compact the session after the `pre_compact` hooks have had their say:
     /// a hook can cancel it, or add guidance for the summary. `trigger` is
     /// `manual` or `auto`.
-    async fn compact_for(&self, trigger: &str) -> anyhow::Result<crate::compact::CompactResult> {
+    async fn compact_for(
+        &self,
+        trigger: &str,
+        keep_recent: usize,
+    ) -> anyhow::Result<crate::compact::CompactResult> {
         let session_id = self.session.lock().await.id.to_string();
         let guidance = self
             .hooks
@@ -1142,6 +1181,7 @@ impl Agent {
             &self.provider,
             &self.memory,
             guidance.as_deref(),
+            keep_recent,
         )
         .await
     }

@@ -1,8 +1,8 @@
 use io_agents::AgentConfig;
 
-/// Show an interactive picker of full agents. Returns the chosen config.
-pub fn run(current_id: &str) -> anyhow::Result<AgentConfig> {
-    let agents = io_agents::builtin::full_agents();
+/// Show an interactive picker of `agents` (the full agents, custom ones
+/// included). Returns the chosen config.
+pub fn run(current_id: &str, agents: Vec<AgentConfig>) -> anyhow::Result<AgentConfig> {
     let items: Vec<(&str, &str)> = agents.iter().map(|a| (a.name, a.description)).collect();
     let current = agents.iter().position(|a| a.id == current_id);
 

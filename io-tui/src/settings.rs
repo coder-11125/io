@@ -23,6 +23,12 @@ const TOGGLES: &[Toggle] = &[
         set: |c, v| c.session.auto_compact = v,
     },
     Toggle {
+        label: "Repo map",
+        desc: "Give the model a map of the symbols in each source file (~2K tokens; see /repomap)",
+        get: |c| c.session.repo_map,
+        set: |c, v| c.session.repo_map = v,
+    },
+    Toggle {
         label: "Auto-allow network fetch",
         desc: "In agent mode, auto-run read-only curl/wget GETs, fetch and web_search without prompting",
         get: |c| c.permissions.allow_network_fetch,

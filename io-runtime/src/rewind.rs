@@ -76,6 +76,9 @@ pub async fn run(
     let session_to_save = {
         let mut s = session.lock().await;
         s.turns.truncate(turn_index);
+        let remaining: std::collections::HashSet<uuid::Uuid> =
+            s.turns.iter().map(|t| t.id).collect();
+        s.pinned.retain(|id| remaining.contains(id));
         s.updated_at = chrono::Utc::now();
         s.clone()
     };

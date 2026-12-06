@@ -667,6 +667,11 @@ pub struct SessionConfig {
     pub max_turns: usize,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    /// Give the model a map of the symbols each source file defines (see
+    /// `crate::repomap`) along with the memory files. Off by default: it
+    /// costs about 2K tokens of context.
+    #[serde(default)]
+    pub repo_map: bool,
 }
 
 fn default_true() -> bool {
@@ -770,6 +775,7 @@ impl Default for SessionConfig {
             memory_enabled: true,
             max_turns: 100,
             max_tokens: 16384,
+            repo_map: false,
         }
     }
 }
@@ -1021,9 +1027,12 @@ mod tests {
         );
         assert_eq!(config.session.max_turns, 50);
 
+        assert!(!config.session.repo_map);
+
         // The file on disk was rewritten to the current schema…
         let rewritten = std::fs::read_to_string(&path).unwrap();
         assert!(rewritten.contains("allow_network_fetch = false"));
+        assert!(rewritten.contains("repo_map = false"));
         assert!(rewritten.contains("theme = \"default\""));
         // …and the inline api key survived the rewrite.
         assert!(rewritten.contains("api_key = \"sk-ant-inline-test\""));

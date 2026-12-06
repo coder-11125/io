@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod command_safety;
+pub mod commands;
 pub mod compact;
 pub mod config;
 pub mod export;
@@ -12,6 +13,7 @@ pub mod os_sandbox;
 pub mod output_style;
 pub mod pricing;
 pub mod provider;
+pub mod repomap;
 pub mod rewind;
 pub mod rules;
 pub mod sandbox;

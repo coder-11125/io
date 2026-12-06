@@ -8,11 +8,12 @@ This document provides comprehensive guidance for AI agents and developers worki
 
 ### Key Features
 - Multi-provider support (13 providers: Anthropic, OpenAI, Gemini, Groq, Ollama, Azure, Bedrock, Mistral, DeepSeek, OpenRouter, xAI, OpenCode Go, OpenCode Zen)
-- 13 built-in tools: read (text, images, PDFs, notebooks), write, edit, multi_edit, notebook_edit, bash, glob, grep, fetch (HTTP GET → readable text, optional extraction prompt), web_search, todo_write (task list), exit_plan_mode, spawn_agent (sub-agent delegation)
+- 14 built-in tools: read (text, images, PDFs, notebooks), write, edit, multi_edit, notebook_edit, bash, glob, grep, fetch (HTTP GET → readable text, optional extraction prompt), web_search, todo_write (task list), exit_plan_mode, spawn_agent (sub-agent delegation, up to four read-only ones in parallel), remember (durable notes in `.io/MEMORY.md`)
 - Working modes cycled with Shift+Tab: default → accept edits → plan (read-only research, then a plan to approve)
 - Edit safety: files must be read before they are modified, and edits are refused if the file changed on disk since
 - Vision input (`read` on images, `@image.png`, Ctrl+V clipboard paste) and extended thinking (`/think`, Alt+T, `think`/`ultrathink` keywords)
-- Built-in agent roles (`io-agents` crate): full agents (build, plan, debug, refactor) and restricted sub-agents (explore, review, test, security, docs, git, …)
+- Built-in agent roles (`io-agents` crate): full agents (build, plan, debug, refactor) and restricted sub-agents (explore, review, test, security, docs, git, …), plus custom agents from `.io/agents/*.md` / `~/.io/agents/*.md`
+- Custom slash commands from `.io/commands/*.md` / `~/.io/commands/*.md`; `/compact N` + `/pin`; `/undo`; `/branches` + `io session tree`; an optional repo map (`session.repo_map`, `/repomap`)
 - Hooks (shell commands at eight lifecycle points) and an MCP client (stdio / streamable HTTP / SSE servers; their tools run as `mcp__<server>__<tool>`)
 - Layered `settings.json` with allow/ask/deny permission rules, memory files (`CLAUDE.md` nesting, `@import`), an optional OS sandbox for bash, output styles and a status-line command
 - Headless mode (`io -p`), session management (`/resume`, `/fork`, `/export`, …), git helpers (`/review`, `/commit`, `/pr`, `--worktree`), `io doctor`/`update`/`completions`
@@ -49,7 +50,8 @@ io/
 │       ├── memory_cmd.rs      # `# note` quick-add, /memory
 │       ├── style_cmd.rs       # /output-style
 │       ├── statusline.rs      # the user's statusLine command
-│       ├── session_cmd.rs     # /resume picker, short ids, export names, replay + transcript lines
+│       ├── session_cmd.rs     # /resume picker, short ids, export names, replay + transcript lines,
+│       │                      #   fork tree (/branches, `io session tree`), undo_seed (/undo)
 │       ├── info_cmd.rs        # /status /context /hooks /agents /todos /bug /terminal-setup reports
 │       ├── doctor.rs          # `io doctor` / /doctor
 │       ├── git_prompts.rs     # /review /commit /pr → prompts
@@ -58,13 +60,13 @@ io/
 │       ├── history.rs         # prompt history + Up/Down browsing
 │       ├── vim.rs             # Vim-style editing state machine
 │       ├── config_cmd.rs      # `io config …` and `io init` handlers
-│       ├── agent.rs           # Agent switching (/agent command)
+│       ├── agent.rs           # Agent switching (/agent command; picks from the custom catalog)
 │       ├── connect.rs         # Interactive provider setup wizard
 │       └── model.rs           # Provider switching (/model command)
 ├── io-tui/                    # Terminal UI components (library crate)
 │   ├── Cargo.toml
 │   └── src/
-│       ├── lib.rs             # Re-exports: picker, readline, render, theme
+│       ├── lib.rs             # Re-exports; SLASH_COMMANDS + slash_commands() (built-ins, then custom)
 │       ├── render.rs          # Terminal rendering: markdown, diffs, tool calls, status line
 │       ├── picker.rs          # Terminal interactive picker (typed Dismissed errors)
 │       ├── readline.rs        # Custom readline with slash commands
@@ -80,7 +82,9 @@ io/
 │   └── src/
 │       ├── lib.rs             # Public API re-exports + load_project_context()
 │       ├── agent.rs           # Agent loop (LLM + tool execution)
-│       ├── compact.rs         # /compact + auto-compact summarization
+│       ├── compact.rs         # /compact + auto-compact summarization (pinned turns, keep-recent)
+│       ├── commands.rs        # Custom slash commands: discovery, $ARGUMENTS/$1..$9 expansion
+│       ├── repomap.rs         # Repo map: regex symbol extraction, ranking, budget, cache
 │       ├── rewind.rs          # /rewind — restore files to an earlier point in the chat
 │       ├── hooks.rs           # Lifecycle hooks: user shell commands around tool calls, prompts, turns
 │       ├── mcp/               # MCP client: config.rs (files, trust), transport.rs (stdio/HTTP/SSE JSON-RPC),
@@ -125,10 +129,12 @@ io/
 │           ├── web_search.rs  # DuckDuckGo / Brave / Tavily search with domain filters
 │           ├── todo.rs        # todo_write
 │           ├── plan.rs        # exit_plan_mode
-│           └── spawn.rs       # spawn_agent — delegate to a restricted sub-agent
+│           ├── remember.rs    # remember — durable notes in .io/MEMORY.md / ~/.io/MEMORY.md
+│           └── spawn.rs       # spawn_agent — delegate to sub-agents (`tasks`: up to 4 in parallel)
 └── io-agents/                 # Built-in agent definitions (library crate)
     └── src/
         ├── agent_config.rs    # AgentConfig + ToolAccess (All / Only(tools)) + auto_allow_writes
+        ├── custom.rs          # Custom agents from .io/agents/*.md (interned &'static strs)
         └── builtin/           # build, plan, debug, explore, review, test,
                                #   security, docs, git, refactor, general
 ```
@@ -316,6 +322,63 @@ seen — the state right before the reverted range began — deleting files
 that didn't exist yet. Only `write`/`edit` calls are tracked; `bash` has no
 file-snapshotting and is out of scope, so file changes made via `bash` are
 left as-is by a rewind.
+
+**Pins and keep-recent compaction** (`compact.rs`, `types.rs`): `Session.pinned`
+holds turn ids (`toggle_pin(index)`; serde-default, so old sessions load).
+`compact::turns_to_summarize(turns, pinned, keep_recent)` picks the turns that
+are neither pinned nor among the last `keep_recent`; only those go into the
+summarization prompt (with a note that the rest stay verbatim) and only those
+are removed (by id), pins of removed turns are pruned. `/compact N` =
+`Agent::compact_keeping(N)`; plain `/compact` and auto-compact keep 0 recent
+turns but still honour pins. `/rewind` also prunes pins of truncated turns.
+`/undo` is `rewind_to(len - 1)`; the TUI puts the turn's prompt back in the
+input box via `session_cmd::undo_seed` (drops inlined `<file …>` blocks and the
+image note).
+
+**Fork tree**: `fork_session` (and `io session fork`) record
+`SessionMetadata.parent` / `forked_at` (turn count at the fork);
+`list_sessions` reads them, `session_cmd::tree_rows` draws the forest (roots
+newest first, forks oldest first; orphans whose parent was deleted are roots),
+`family_rows` narrows it to the current session's tree for `/branches`.
+
+**Custom agents and commands** (`io-agents/src/custom.rs`,
+`io-runtime/src/commands.rs`): both are markdown files with optional `---`
+front matter, user dir first then project dir (project wins), built-in ids /
+command names can never be replaced, and the REPL re-reads them before every
+prompt. Agent strings are interned (`AgentConfig` holds `&'static str`); a
+project agent's `auto_allow_writes` is ignored (only `~/.io/agents` may set it,
+since repository files must not skip the user's prompts). `custom::catalog`
+feeds Tab / `/agent` / `/agents` and `SpawnAgentTool::with_agents`. Command
+names are `[a-z0-9-_:]`; `commands::expand` substitutes `$1`–`$9` first, then
+`$ARGUMENTS` (so arguments containing `$2` aren't re-substituted), appending
+the arguments when the body has neither; the expanded text goes through
+`@file` resolution. `io_tui::set_extra_slash_commands` adds them to the popup.
+
+**Parallel sub-agents** (`tools/spawn.rs`): `spawn_agent` accepts `tasks`
+(≤ `MAX_PARALLEL` = 4 `{agent_id, task}`) as well as the single form. Every
+agent in a parallel call must lack `write`/`edit`/`multi_edit`/`notebook_edit`/
+`bash` (`can_run_in_parallel`), else the whole call is refused before anything
+runs. They run with `join_all`; output is "N of M sub-agents finished." plus a
+section per agent, and is an error only if all failed. Permission-wise
+`sandbox::spawn_agent_ids` lists the ids: a session approval covers a parallel
+call only if every id is approved, and "Always" approves each id.
+
+**remember** (`tools/remember.rs`): registered in `build_agent` (not in
+`BUILTIN_TOOLS`, so sub-agents don't get it). Appends one cleaned bullet
+(≤ 500 chars, duplicates reported, not re-added) to `.io/MEMORY.md` or, with
+`scope: user`, `~/.io/MEMORY.md`, via `instructions::append_note`. It prompts
+like a write in agent/prompt modes and is denied in plan mode.
+`instructions::discover` loads `~/.io/MEMORY.md` after the user's files and
+`.io/MEMORY.md` right before `CLAUDE.local.md`; `io init` gitignores the latter.
+
+**Repo map** (`repomap.rs`): with `session.repo_map = true`, `build_agent`
+appends `repomap::build(root, DEFAULT_BUDGET_CHARS)` (a `<repo-map>` block) to
+the project context, so sub-agents get it too. Files come from
+`ignore::WalkBuilder` (gitignore-aware; ≤ 5000 files, ≤ 256 KB each); symbols
+are extracted per extension with line regexes (top-level and lightly indented
+only), ranked by non-test/vendor, then symbol count, then path, and cut to the
+budget with an "… N more file(s)" line. One cached map, keyed by root, budget
+and a path/size/mtime fingerprint. `/repomap` shows it in the pager.
 
 **Edit safety** (`tools/file_state.rs`): one `FileTracker` is shared by
 `read`, `write`, `edit`, `multi_edit` and `notebook_edit` in a registry (built by
@@ -913,6 +976,7 @@ prompt_cache = true           # mark system prompt + conversation prefix cacheab
 auto_compact = true
 memory_enabled = true
 max_turns = 100
+repo_map = false              # send a <repo-map> of symbols per source file
 
 [thinking]
 enabled = false               # reason before answering on every turn (/think, Alt+T)
@@ -1004,17 +1068,17 @@ struct Cli {
 - `io config {show|set}` - Configuration management. `config set` keys:
   `provider.default`, `provider.<name>.model`, `provider.<name>.api_key_env`,
   `provider.azure.deployment`, `session.auto_compact`, `session.memory_enabled`,
-  `session.max_turns`, `session.max_tokens`, `permissions.default`,
+  `session.max_turns`, `session.max_tokens`, `session.repo_map`, `permissions.default`,
   `permissions.allow_network_fetch`, `permissions.allowed_commands`,
   `permissions.denied_commands`, `thinking.enabled`, `thinking.budget_tokens`,
   `thinking.keywords`, `theme`
 - `io mcp {add|list|get|remove}` - MCP server management (see **MCP** above)
-- `io session {list|show|rename|export|fork|delete}` - ids may be unique prefixes
+- `io session {list|show|rename|export|fork|delete|tree}` - ids may be unique prefixes; `tree` draws forks under their parents
 - `io doctor` (exit 1 on a failed check), `io update [--install]`, `io completions <shell>`, `io logout [provider]`
 - Flags: `-p/--print`, `--output-format`, `--max-turns`, `--allowedTools`, `--disallowedTools`, `--append-system-prompt`, `--permission-mode`, `-r/--resume`, `--add-dir`, `--worktree [name]`
 - `io init` - Initialize project-level config
 
-**TUI slash commands**: `/help`, `/new`, `/agent`, `/connect`, `/model`, `/theme`, `/cost`, `/compact`, `/mcp` (`/mcp reconnect`), `/resume`, `/clear`, `/rename`, `/fork`, `/export`, `/status`, `/context` (`/context refresh` = the old catalog lookup), `/todos`, `/hooks`, `/agents`, `/permissions`, `/add-dir`, `/memory`, `/init`, `/output-style`, `/review`, `/commit`, `/pr`, `/doctor`, `/vim`, `/logout`, `/usage`, `/terminal-setup`, `/bug`, `/rewind` (also triggered by pressing Esc twice within 500 ms at the idle prompt), `/plan` (toggle plan mode), `/think [on|off|low|medium|high|<tokens>]` (persists to `[thinking]`), `/exit` (also `/quit`, `/q`).
+**TUI slash commands**: `/help`, `/new`, `/agent`, `/connect`, `/model`, `/theme`, `/cost`, `/compact`, `/mcp` (`/mcp reconnect`), `/resume`, `/clear`, `/rename`, `/fork`, `/export`, `/status`, `/context` (`/context refresh` = the old catalog lookup), `/todos`, `/hooks`, `/agents`, `/permissions`, `/add-dir`, `/memory`, `/init`, `/output-style`, `/review`, `/commit`, `/pr`, `/doctor`, `/vim`, `/logout`, `/usage`, `/terminal-setup`, `/bug`, `/rewind` (also triggered by pressing Esc twice within 500 ms at the idle prompt), `/undo`, `/pin [n]`, `/compact [N]`, `/branches`, `/repomap`, custom `/<name>` commands, `/plan` (toggle plan mode), `/think [on|off|low|medium|high|<tokens>]` (persists to `[thinking]`), `/exit` (also `/quit`, `/q`).
 **Command output.** Results go through the scrollback (`line_buf`) via
 `tui.rs::notice` / `print_info_lines` — never straight onto the rows above the
 prompt bar, because `draw_prompt_bar` clears everything from `MAX_INPUT_LINES + 2`
@@ -1154,8 +1218,8 @@ Message history is built inline in `Agent::run_turn_inner`:
 
 ## Testing
 
-The project has 551 unit tests (456 in `io-runtime`, 81 in `io`, 13 in `io-tui`, 1 in
-`io-agents`) plus 69 integration tests (14 in `io-runtime/tests/mcp.rs`, described below, and 55 in
+The project has 597 unit tests (481 in `io-runtime`, 89 in `io`, 20 in `io-tui`, 7 in
+`io-agents`) plus 74 integration tests (14 in `io-runtime/tests/mcp.rs`, described below, and 60 in
 `io-runtime/tests/agent_loop.rs` — full agent-loop runs
 against a scripted mock provider, covering tool execution, permission
 prompting/denial, streaming events, usage tracking, session resumption,
@@ -1218,6 +1282,13 @@ Run with `cargo test`.
 | `types.rs` | `TurnUsage` cost with cache traffic (Anthropic and OpenAI rates, unknown-model fallback), serde of cache fields (omitted at 0, old records load) |
 | `io/src/stream.rs` | ThinkParser: plain text, think blocks, tags split across deltas, unterminated blocks, multibyte boundaries |
 | `io-tui/src/render.rs` | `splash_box_width`: default width for short input, growth for long input, clamping at the terminal-width cap, narrow-terminal floor |
+| `io-agents/src/custom.rs` | front matter, files without it, bad ids / empty prompts skipped, user-only `auto_allow_writes`, project-over-user overrides, built-ins never replaced, interning |
+| `commands.rs`, `io-tui/src/lib.rs` | discovery + overrides + reserved names, `$ARGUMENTS` / positional expansion and fallback, `find`; custom popup entries can't shadow built-ins |
+| `repomap.rs` | symbol extraction per language, ranking, budget cut, gitignore, cache |
+| `compact.rs`, `types.rs` (pins) | turn selection with pins and keep-recent; pin toggling; old sessions load |
+| `tools/{spawn,remember}.rs`, `sandbox.rs` (spawn/remember) | `tasks` parsing and limits, parallel-safety rule; note cleaning, dedupe, scopes; every parallel id needs approval; plan mode refuses `remember` |
+| `io/src/session_cmd.rs` (tree/undo), `io/src/info_cmd.rs`, `io/src/config_cmd.rs` | fork tree layout and family, orphan roots, `undo_seed`; custom agents marked in `/agents`; `session.repo_map` key |
+| `agent_loop.rs` (agents & context) | fork parent recorded, compaction keeping pinned + recent turns, undo restoring a file, parallel read-only sub-agents, refusal of a parallel mutating sub-agent |
 
 ### CI
 

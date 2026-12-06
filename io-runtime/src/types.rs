@@ -43,6 +43,10 @@ pub struct Session {
     /// Summary injected into context after a /compact. Replaces the cleared turns.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Ids of turns pinned with `/pin`: compaction keeps them word for word
+    /// instead of folding them into the summary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +57,12 @@ pub struct SessionMetadata {
     /// A name given with `/rename`, shown in `/resume` and `io session list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The session this one was forked from (`/fork`), for the session tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<SessionId>,
+    /// How many turns the parent had when this session was forked from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_at: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,8 +163,29 @@ impl Session {
                 model,
                 provider,
                 name: None,
+                parent: None,
+                forked_at: None,
             },
             summary: None,
+            pinned: Vec::new(),
+        }
+    }
+
+    /// Whether the turn with `id` is pinned.
+    pub fn is_pinned(&self, id: Uuid) -> bool {
+        self.pinned.contains(&id)
+    }
+
+    /// Pin or unpin the turn at `index` (0-based); returns whether it is now
+    /// pinned, or `None` if there is no such turn.
+    pub fn toggle_pin(&mut self, index: usize) -> Option<bool> {
+        let id = self.turns.get(index)?.id;
+        if let Some(at) = self.pinned.iter().position(|p| *p == id) {
+            self.pinned.remove(at);
+            Some(false)
+        } else {
+            self.pinned.push(id);
+            Some(true)
         }
     }
 
@@ -204,6 +235,40 @@ mod tests {
             None,
         );
         assert!((usage.cost.unwrap() - 0.00625).abs() < 1e-9);
+    }
+
+    fn turn(text: &str) -> Turn {
+        Turn {
+            id: Uuid::new_v4(),
+            timestamp: Utc::now(),
+            user_message: text.into(),
+            assistant_message: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn pins_toggle_by_turn_and_follow_its_id() {
+        let mut s = Session::new("m".into(), "p".into());
+        s.add_turn(turn("a"));
+        s.add_turn(turn("b"));
+        assert_eq!(s.toggle_pin(1), Some(true));
+        assert!(s.is_pinned(s.turns[1].id));
+        assert!(!s.is_pinned(s.turns[0].id));
+        assert_eq!(s.toggle_pin(1), Some(false));
+        assert!(s.pinned.is_empty());
+        assert_eq!(s.toggle_pin(5), None);
+    }
+
+    #[test]
+    fn sessions_saved_before_pins_and_forks_still_load() {
+        let s = Session::new("m".into(), "p".into());
+        let json = serde_json::to_value(&s).unwrap();
+        assert!(json.get("pinned").is_none(), "empty pin list is omitted");
+        assert!(json["metadata"].get("parent").is_none());
+        let old: Session = serde_json::from_value(json).unwrap();
+        assert!(old.pinned.is_empty() && old.metadata.parent.is_none());
     }
 
     #[test]

@@ -20,7 +20,7 @@
 ## Features
 
 - **Multi-provider** — 13 LLM providers supported (Anthropic, OpenAI, Gemini, Groq, DeepSeek, Mistral, Ollama, Azure, Bedrock, OpenRouter, xAI, OpenCode Go, OpenCode Zen)
-- **13 built-in tools** — `read`, `write`, `edit`, `multi_edit`, `notebook_edit`, `bash`, `glob`, `grep`, `fetch`, `web_search`, `todo_write`, `exit_plan_mode`, `spawn_agent` for full codebase interaction
+- **14 built-in tools** — `read`, `write`, `edit`, `multi_edit`, `notebook_edit`, `bash`, `glob`, `grep`, `fetch`, `web_search`, `todo_write`, `exit_plan_mode`, `spawn_agent`, `remember` for full codebase interaction
 - **Task list** — the model plans multi-step work with `todo_write`; the checklist renders live in the scrollback
 - **Plan mode** — Shift+Tab cycles *default → accept edits → plan*. Plan mode is read-only; the model researches, then proposes a plan with `exit_plan_mode` for you to approve
 - **Safe editing** — files must be read before they are edited, and edits are refused if the file changed on disk since the read (by you, a formatter, another process)
@@ -34,7 +34,12 @@
 - **OS sandbox** — optional bubblewrap (Linux) / Seatbelt (macOS) confinement for `bash`: read-only filesystem, hidden credentials, no network
 - **Output styles & status line** — `/output-style` (concise, explanatory, learning, or your own) and a user-supplied status-line command
 - **Headless mode** — `io -p "prompt"` with stdin piping, `--output-format text|json|stream-json`, `--max-turns`, `--allowedTools`, `--permission-mode`
-- **Sessions** — `/resume`, `--resume <id>`, `/rename`, `/fork`, `/export`, `/clear`; git helpers `/review`, `/commit`, `/pr` and `io --worktree`
+- **Sessions** — `/resume`, `--resume <id>`, `/rename`, `/fork`, `/branches` (forks as a tree), `/export`, `/clear`, `/undo`; git helpers `/review`, `/commit`, `/pr` and `io --worktree`
+- **Custom agents and commands** — a markdown file in `.io/agents/` defines an agent (full, or a sub-agent with a tool list); one in `.io/commands/` becomes a slash command with `$ARGUMENTS` / `$1`…`$9`
+- **Parallel sub-agents** — `spawn_agent` runs up to four read-only sub-agents side by side
+- **Agent memory** — the `remember` tool saves durable notes to `.io/MEMORY.md` (or `~/.io/MEMORY.md`), loaded into every later session
+- **Smarter compaction** — `/compact N` keeps the last N turns as they are, and `/pin` keeps chosen turns word for word
+- **Repo map** — an optional map of the symbols in each source file (`session.repo_map`, `/repomap`) so the model knows the codebase's shape from the first turn
 - **Prompt editing** — history (Up/Down, Ctrl+R), multi-line input, Vim mode, Ctrl+O transcript, Ctrl+B to background a command, messages queued while the model works
 - **Cost tracking** — Built-in API cost calculation with `/cost` command for supported providers
 - **Interactive & single-shot modes** — Full-screen REPL with splash screen, prompt bar, and scrollback
@@ -155,19 +160,23 @@ Launches an interactive session with a streaming agent loop. Commands:
 | `/resume` | Go back to an earlier session (shows its last turns) |
 | `/rename <name>` | Name this session |
 | `/fork` | Branch this session into a copy and continue on it |
+| `/branches` | This session's forks as a tree; pick one to switch to it |
+| `/undo` | Undo the last turn: restore the files it changed and put its prompt back in the input box |
 | `/export [file]` | Write this session to a Markdown file |
-| `/agent` | Switch agent mode (build, plan, debug, refactor) |
+| `/agent` | Switch agent mode (build, plan, debug, refactor, and custom full agents) |
 | `/connect` | Set up a provider interactively (with live model fetching) |
 | `/login` | Sign in with OAuth (ChatGPT / Claude) |
 | `/model` | Switch between configured providers |
 | `/theme` | Switch UI color theme (12 themes) |
 | `/cost` | Show API cost summary for the current session |
-| `/compact` | Summarize and compress conversation history |
+| `/compact [N]` | Summarize the conversation, keeping the last N turns (and pinned ones) as they are |
+| `/pin [n]` | Pin turn n (default: the last) so `/compact` keeps it word for word; again to unpin |
+| `/repomap` | Show the symbol map of the source files |
 | `/status` | Version, model, mode, settings files, rules, memory files, MCP, sandbox |
 | `/context` | Where the context window is going (`/context refresh` re-fetches model limits) |
 | `/todos` | The model's current task list |
 | `/hooks` | Configured hooks |
-| `/agents` | Built-in agents and sub-agents |
+| `/agents` | Built-in and custom agents and sub-agents |
 | `/permissions [allow\|ask\|deny <rule> \| remove <rule>]` | Show or edit permission rules |
 | `/add-dir <dir>` | Let file tools reach another directory this session |
 | `/memory` | Open a memory file (`CLAUDE.md`…) in `$VISUAL` / `$EDITOR` |
@@ -187,6 +196,7 @@ Launches an interactive session with a streaming agent loop. Commands:
 | `/think [on\|off\|low\|medium\|high\|<tokens>]` | Toggle extended thinking, or set its token budget |
 | `/exit`, `/quit`, `/q` | Exit the session |
 | `!<cmd>` | Run a shell command directly |
+| `/<custom>` | A command from `.io/commands/*.md` or `~/.io/commands/*.md` |
 
 | Key | Action |
 |---|---|
@@ -314,6 +324,7 @@ api_key_env = "ANTHROPIC_API_KEY"
 auto_compact = true
 memory_enabled = true
 max_turns = 100
+repo_map = false        # send a map of the symbols in each source file (/repomap)
 
 [permissions]
 default = "agent"       # "allow" | "agent" | "prompt" | "deny"
@@ -472,6 +483,73 @@ directory, and key/token/env files never. `# always run clippy` saves a note
 (you pick which file), `/memory` opens one in your editor and `/init` has the
 agent write a `CLAUDE.md` for the project.
 
+The model keeps its own notes with the `remember` tool: a short fact (a build
+quirk, a convention, a preference you stated) goes to `.io/MEMORY.md` (project,
+`io init` adds it to `.gitignore`) or `~/.io/MEMORY.md` (`scope: user`), and is
+loaded with the other memory files from then on. Each note is one bullet of at
+most 500 characters; duplicates are skipped. Saving a note asks for permission
+like an edit does, and plan mode refuses it.
+
+### Custom agents
+
+Each markdown file in `.io/agents/` (the project's) or `~/.io/agents/` (yours)
+is an agent; its file name (`[a-z0-9_-]`) is the id and its body the system
+prompt. Optional front matter:
+
+```markdown
+---
+name: Reviewer
+description: Reviews diffs for bugs
+tools: read, glob, grep        # omit or `all` for a full agent
+model: claude-sonnet-4-6       # a suggestion, like the built-ins'
+auto_allow_writes: true        # honoured in ~/.io/agents only
+---
+You review code for correctness …
+```
+
+An agent with every tool is a *full* agent: Tab and `/agent` switch to it. One
+with a tool list is a *sub-agent* the model can delegate to with `spawn_agent`.
+A project agent replaces a user agent with the same id; neither can replace a
+built-in. Files are re-read before every prompt.
+
+`spawn_agent` also takes `tasks` — up to four `{agent_id, task}` pairs that run
+at the same time. Only sub-agents that can't change anything (no `write`,
+`edit`, `multi_edit`, `notebook_edit` or `bash`) may run in parallel; the
+results come back together, and one failing doesn't sink the others.
+
+### Custom slash commands
+
+Each markdown file in `.io/commands/` or `~/.io/commands/` is a slash command
+named after the file (`review-pr.md` → `/review-pr`; letters, digits, `-`, `_`
+and `:`). Its body is the prompt sent to the model:
+
+```markdown
+---
+description: Review a pull request
+argument-hint: <number>
+---
+Review pull request #$1. Focus on $ARGUMENTS …
+```
+
+`$ARGUMENTS` is everything after the command and `$1`…`$9` its words; without
+either, the arguments are appended. `@file` mentions in the body are expanded.
+Commands show in the `/` popup and `/help`; a project command replaces a user
+one, and built-in names can't be taken.
+
+### Compaction, pins and the repo map
+
+`/compact` summarizes the conversation into a summary the model sees in place
+of the turns (a second compaction folds in the first summary). `/compact 3`
+keeps the last three turns as they are, and `/pin` (the last turn) or `/pin 4`
+marks turns that are never summarized; `/pin` again unpins. Auto-compaction at
+80% of the context window keeps pinned turns too.
+
+With `session.repo_map = true` (or the `/config` toggle) the model also gets a
+map of the repository: each source file with the functions, types and classes
+it defines (Rust, Python, JavaScript/TypeScript, Go, Java/Kotlin/Scala, Ruby),
+within about 8,000 characters, files with the most symbols first and tests and
+vendored code last. `.gitignore` is honoured. `/repomap` shows it.
+
 ### OS sandbox
 
 With `"sandbox": {"enabled": true}` the `bash` tool (and sub-agents' bash) runs
@@ -536,6 +614,7 @@ io config show
 # Modify config
 io config set provider.default anthropic
 io config set session.auto_compact true
+io config set session.repo_map true
 io config set permissions.default allow
 
 # Initialize io in the current project
@@ -570,6 +649,9 @@ io session rename <id> "refactor of the parser"
 io session export <id> [file.md]
 io session fork <id>
 io session delete <id>
+
+# Every session as a tree, forks under the session they came from
+io session tree
 ```
 
 ## Architecture
@@ -594,7 +676,7 @@ io/
 │       ├── memory_cmd.rs        # `# note` quick-add and /memory
 │       ├── style_cmd.rs         # /output-style
 │       ├── statusline.rs        # the user's status-line command
-│       ├── session_cmd.rs       # /resume, /export, short ids, replay and transcript lines
+│       ├── session_cmd.rs       # /resume, /export, /branches + `session tree`, /undo, replay lines
 │       ├── info_cmd.rs          # /status /context /hooks /agents /todos /bug reports
 │       ├── doctor.rs            # `io doctor` / /doctor checks
 │       ├── git_prompts.rs       # /review /commit /pr prompts
@@ -602,14 +684,14 @@ io/
 │       ├── update.rs            # `io update`
 │       ├── history.rs           # prompt history (Up/Down, Ctrl+R)
 │       ├── vim.rs               # Vim-style prompt editing
-│       ├── agent.rs             # Agent switching (/agent command)
+│       ├── agent.rs             # Agent switching (/agent command, custom agents included)
 │       ├── connect.rs           # Interactive provider setup wizard (13 providers)
 │       └── model.rs             # Provider switching (/model command)
 │
 ├── io-tui/                      # Terminal UI components (library crate)
 │   ├── Cargo.toml
 │   └── src/
-│       ├── lib.rs               # Re-exports: picker, readline, render, theme
+│       ├── lib.rs               # Re-exports; the slash command list (built-in + custom)
 │       ├── render.rs            # Terminal rendering: markdown, diffs, splash, prompt bar, scrollback
 │       ├── picker.rs            # Terminal interactive picker (arrow keys, viewport)
 │       ├── readline.rs          # Custom readline with slash commands
@@ -625,7 +707,9 @@ io/
 │   └── src/
 │       ├── lib.rs               # Crate root — re-exports public API + load_project_context()
 │       ├── agent.rs             # Agent loop: LLM completion + tool execution (sync & streaming)
-│       ├── compact.rs           # /compact + auto-compact summarization
+│       ├── compact.rs           # /compact + auto-compact summarization (pins, keep-recent)
+│       ├── commands.rs          # Custom slash commands from .io/commands/*.md
+│       ├── repomap.rs           # Repo map: symbols per source file, ranked, within a budget
 │       ├── rewind.rs            # /rewind — restore files to an earlier point in the chat
 │       ├── hooks.rs             # Lifecycle hooks: shell commands around tool calls, prompts, sessions
 │       ├── settings.rs          # Layered settings.json (user/project/local/managed)
@@ -658,7 +742,8 @@ io/
 │       │   ├── web_search.rs    # Web search (DuckDuckGo / Brave / Tavily) with domain filters
 │       │   ├── todo.rs          # todo_write — the model's task list
 │       │   ├── plan.rs          # exit_plan_mode — present a plan for approval
-│       │   └── spawn.rs         # spawn_agent — delegate to a restricted sub-agent
+│       │   ├── remember.rs      # remember — save a durable note to .io/MEMORY.md
+│       │   └── spawn.rs         # spawn_agent — delegate to sub-agents (up to 4 in parallel)
 │       │
 │       └── provider/            # LLM provider implementations
 │           ├── mod.rs           # ProviderKind enum, CompletionModel trait, create_provider()
@@ -671,6 +756,7 @@ io/
 ├── io-agents/                   # Built-in agent definitions (library crate)
 │   └── src/
 │       ├── agent_config.rs      # AgentConfig + ToolAccess + auto_allow_writes
+│       ├── custom.rs            # Custom agents from .io/agents/*.md and ~/.io/agents/*.md
 │       └── builtin/             # build, plan, debug, explore, review, test,
 │                                #   security, docs, git, refactor, general
 │
@@ -730,7 +816,8 @@ Agent.run_turn() / run_turn_streaming()
 | **`web_search`** | Search the web; `allowed_domains` / `blocked_domains` filter results |
 | **`todo_write`** | Create and update the task list shown live in the TUI |
 | **`exit_plan_mode`** | Present a plan for approval while plan mode is active |
-| **`spawn_agent`** | Delegate a scoped task to a restricted sub-agent |
+| **`spawn_agent`** | Delegate a scoped task to a restricted sub-agent, or (`tasks`) up to four read-only ones in parallel |
+| **`remember`** | Save a short durable note to `.io/MEMORY.md` (or `~/.io/MEMORY.md`), loaded in later sessions |
 
 MCP servers contribute further tools named `mcp__<server>__<tool>`.
 
@@ -746,7 +833,7 @@ cargo build
 cargo run -- "your prompt"
 cargo run --
 
-# Run tests (551 unit tests + 69 integration tests; the MCP tests need `python3`)
+# Run tests (597 unit tests + 74 integration tests; the MCP tests need `python3`)
 cargo test
 
 # Add a new provider

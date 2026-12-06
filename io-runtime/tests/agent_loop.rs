@@ -2078,3 +2078,200 @@ async fn sessions_can_be_renamed_and_forked() {
     agent.rename_session("").await.unwrap();
     assert!(agent.session_snapshot().await.metadata.name.is_none());
 }
+
+#[tokio::test]
+async fn a_fork_remembers_where_it_came_from() {
+    let db = temp_path("io-test-fork-parent", ".db");
+    let provider = MockProvider::new(vec![text_response("one"), text_response("two")]);
+    let agent = make_agent_at(provider, PermissionChecker::new("allow"), db.clone(), None);
+    agent.run_turn("first").await.unwrap();
+    agent.run_turn("second").await.unwrap();
+    let original = agent.session_id().await;
+    let copy = agent.fork_session().await.unwrap();
+
+    let store = SessionStore::with_path(db).unwrap();
+    let forked = store.load_session(copy).unwrap();
+    assert_eq!(forked.metadata.parent, Some(original));
+    assert_eq!(forked.metadata.forked_at, Some(2));
+    let listed = store.list_sessions().unwrap();
+    let summary = listed.iter().find(|s| s.id == copy).unwrap();
+    assert_eq!(summary.parent, Some(original));
+}
+
+#[tokio::test]
+async fn compaction_keeps_pinned_and_recent_turns_word_for_word() {
+    let db = temp_path("io-test-pin", ".db");
+    let provider = MockProvider::new(vec![
+        text_response("a1"),
+        text_response("a2"),
+        text_response("a3"),
+        text_response("a4"),
+        text_response("summary of turns 2 and 3"),
+    ]);
+    let agent = make_agent_at(
+        provider.clone(),
+        PermissionChecker::new("allow"),
+        db.clone(),
+        None,
+    );
+    for q in ["q1", "q2", "q3", "q4"] {
+        agent.run_turn(q).await.unwrap();
+    }
+    assert!(agent.toggle_pin(0).await.unwrap());
+    assert!(agent.toggle_pin(9).await.is_err());
+
+    let result = agent.compact_keeping(1).await.unwrap();
+    assert_eq!((result.turns_compacted, result.turns_kept), (2, 2));
+
+    // Only the unpinned, older turns went to the summarizer.
+    let prompt = last_user_text(provider.recorded_requests().last().unwrap());
+    assert!(prompt.contains("q2") && prompt.contains("q3"), "{prompt}");
+    assert!(!prompt.contains("q1") && !prompt.contains("q4"), "{prompt}");
+
+    let session = SessionStore::with_path(db)
+        .unwrap()
+        .load_session(agent.session_id().await)
+        .unwrap();
+    let kept: Vec<&str> = session
+        .turns
+        .iter()
+        .map(|t| t.user_message.as_str())
+        .collect();
+    assert_eq!(kept, ["q1", "q4"]);
+    assert_eq!(session.summary.as_deref(), Some("summary of turns 2 and 3"));
+    assert!(session.is_pinned(session.turns[0].id));
+}
+
+#[tokio::test]
+async fn undoing_the_last_turn_restores_its_file_and_drops_it() {
+    let file = temp_path("io-test-undo", ".txt");
+    let path = file.to_str().unwrap().to_string();
+    std::fs::write(&file, "before").unwrap();
+    let provider = MockProvider::new(vec![
+        tool_response("read", serde_json::json!({"file_path": path})),
+        tool_response(
+            "write",
+            serde_json::json!({"path": path, "content": "after"}),
+        ),
+        text_response("rewrote it"),
+    ]);
+    let agent = make_agent(provider, PermissionChecker::new("allow"));
+    agent.run_turn("change the file").await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+
+    let turns = agent.session_turns().await.len();
+    let result = agent.rewind_to(turns - 1).await.unwrap();
+    assert_eq!(result.files_restored.len(), 1);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+    assert!(agent.session_turns().await.is_empty());
+}
+
+#[tokio::test]
+async fn read_only_sub_agents_run_side_by_side() {
+    // Both sub-agents answer straight away; their calls may reach the mock in
+    // either order, so the two answers are interchangeable.
+    let provider = MockProvider::new(vec![
+        tool_response(
+            "spawn_agent",
+            serde_json::json!({"tasks": [
+                {"agent_id": "explore", "task": "find the parser"},
+                {"agent_id": "review", "task": "review the parser"}
+            ]}),
+        ),
+        text_response("sub-agent answer"),
+        text_response("sub-agent answer"),
+        text_response("parent done"),
+    ]);
+    let permissions = Arc::new(PermissionChecker::new("allow"));
+    let mut tools = default_registry();
+    tools.register(Box::new(io_runtime::SpawnAgentTool::new(
+        provider.clone(),
+        "mock-model".to_string(),
+        1024,
+        permissions.clone(),
+        None,
+    )));
+    let agent = Agent::new(
+        provider.clone(),
+        tools,
+        SessionStore::with_path(temp_path("io-test", ".db")).unwrap(),
+        permissions,
+        "You are a test agent.".to_string(),
+        None,
+        None,
+        "mock-model".to_string(),
+        1024,
+        false,
+        None,
+    );
+    assert_eq!(
+        agent.run_turn("look at it twice").await.unwrap(),
+        "parent done"
+    );
+
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 4);
+    let result = requests[3]
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .find_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(result.contains("2 of 2 sub-agents finished"), "{result}");
+    assert!(
+        result.contains("explore") && result.contains("review"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn sub_agents_that_change_files_cannot_run_in_parallel() {
+    let provider = MockProvider::new(vec![
+        tool_response(
+            "spawn_agent",
+            serde_json::json!({"tasks": [
+                {"agent_id": "explore", "task": "a"},
+                {"agent_id": "git", "task": "b"}
+            ]}),
+        ),
+        text_response("parent done"),
+    ]);
+    let permissions = Arc::new(PermissionChecker::new("allow"));
+    let mut tools = default_registry();
+    tools.register(Box::new(io_runtime::SpawnAgentTool::new(
+        provider.clone(),
+        "mock-model".to_string(),
+        1024,
+        permissions.clone(),
+        None,
+    )));
+    let agent = Agent::new(
+        provider.clone(),
+        tools,
+        SessionStore::with_path(temp_path("io-test", ".db")).unwrap(),
+        permissions,
+        "You are a test agent.".to_string(),
+        None,
+        None,
+        "mock-model".to_string(),
+        1024,
+        false,
+        None,
+    );
+    agent.run_turn("do both").await.unwrap();
+    // No sub-agent ran: the parent's second call is the next request.
+    let requests = provider.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    let refused = requests[1]
+        .messages
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .any(|b| {
+            matches!(b, ContentBlock::ToolResult { content, is_error, .. }
+            if content.contains("alongside") && *is_error == Some(true))
+        });
+    assert!(refused);
+}

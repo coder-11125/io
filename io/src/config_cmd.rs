@@ -56,6 +56,7 @@ fn set_config_key(
         ["provider", "default"] => config.provider.default = value.to_string(),
         ["session", "auto_compact"] => config.session.auto_compact = parse_bool(key, value)?,
         ["session", "memory_enabled"] => config.session.memory_enabled = parse_bool(key, value)?,
+        ["session", "repo_map"] => config.session.repo_map = parse_bool(key, value)?,
         ["session", "max_turns"] => {
             config.session.max_turns = value
                 .parse()
@@ -111,7 +112,7 @@ fn set_config_key(
             "unknown config key: {key}\nSupported: provider.default, provider.<name>.model, \
              provider.<name>.api_key_env, provider.<name>.auth (api_key|oauth), \
              provider.azure.deployment, session.auto_compact, \
-             session.memory_enabled, session.max_turns, session.max_tokens, \
+             session.memory_enabled, session.max_turns, session.max_tokens, session.repo_map, \
              permissions.default, permissions.allow_network_fetch, \
              permissions.allowed_commands, permissions.denied_commands, thinking.enabled, \
              thinking.budget_tokens, thinking.keywords, theme"
@@ -244,6 +245,7 @@ fn missing_ignore_lines(existing: &str) -> Vec<&'static str> {
     [
         ".io/settings.local.json",
         "CLAUDE.local.md",
+        ".io/MEMORY.md",
         ".io/worktrees/",
     ]
     .into_iter()
@@ -257,15 +259,15 @@ mod tests {
 
     #[test]
     fn init_ignores_personal_files_once() {
-        assert_eq!(missing_ignore_lines("target/\n").len(), 3);
+        assert_eq!(missing_ignore_lines("target/\n").len(), 4);
         assert_eq!(
             missing_ignore_lines("target/\n.io/settings.local.json\nCLAUDE.local.md\n"),
-            [".io/worktrees/"]
+            [".io/MEMORY.md", ".io/worktrees/"]
         );
-        assert!(
-            missing_ignore_lines(".io/settings.local.json\nCLAUDE.local.md\n.io/worktrees/\n")
-                .is_empty()
-        );
+        assert!(missing_ignore_lines(
+            ".io/settings.local.json\nCLAUDE.local.md\n.io/MEMORY.md\n.io/worktrees/\n"
+        )
+        .is_empty());
     }
 
     #[test]
@@ -313,5 +315,14 @@ mod tests {
         assert!(set_config_key(&mut config, "thinking.budget_tokens", "lots").is_err());
         assert!(set_config_key(&mut config, "thinking.budget_tokens", "100").is_err());
         assert_eq!(config.thinking.budget_tokens, 12_000);
+    }
+
+    #[test]
+    fn config_set_turns_the_repo_map_on() {
+        let mut config = io_runtime::config::Config::default();
+        assert!(!config.session.repo_map);
+        set_config_key(&mut config, "session.repo_map", "true").unwrap();
+        assert!(config.session.repo_map);
+        assert!(set_config_key(&mut config, "session.repo_map", "on").is_err());
     }
 }

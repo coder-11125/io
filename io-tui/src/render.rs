@@ -905,6 +905,11 @@ pub fn tool_detail(name: &str, input: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        "remember" => input
+            .get("note")
+            .and_then(|v| v.as_str())
+            .map(|n| preview(n, 70))
+            .unwrap_or_default(),
         "todo_write" => {
             let n = input
                 .get("todos")
@@ -913,6 +918,19 @@ pub fn tool_detail(name: &str, input: &serde_json::Value) -> String {
             format!("{n} item{}", if n == 1 { "" } else { "s" })
         }
         n if n.starts_with("mcp__") => mcp_detail(name, input),
+        "spawn_agent" if input.get("tasks").is_some() => {
+            let ids: Vec<&str> = input
+                .get("tasks")
+                .and_then(|v| v.as_array())
+                .map(|tasks| {
+                    tasks
+                        .iter()
+                        .filter_map(|t| t.get("agent_id").and_then(|v| v.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            format!("[{} in parallel]  {}", ids.len(), ids.join(", "))
+        }
         "spawn_agent" => {
             let agent_id = input.get("agent_id").and_then(|v| v.as_str()).unwrap_or("");
             let task = input.get("task").and_then(|v| v.as_str()).unwrap_or("");
@@ -1657,6 +1675,18 @@ mod tests {
         assert_eq!(
             tool_detail("fetch", &serde_json::json!({"url": "https://x.dev"})),
             "https://x.dev"
+        );
+        assert_eq!(
+            tool_detail("remember", &serde_json::json!({"note": "use\n pnpm"})),
+            "use pnpm"
+        );
+        let parallel = serde_json::json!({"tasks": [
+            {"agent_id": "explore", "task": "a"},
+            {"agent_id": "review", "task": "b"}
+        ]});
+        assert_eq!(
+            tool_detail("spawn_agent", &parallel),
+            "[2 in parallel]  explore, review"
         );
     }
 

@@ -6,7 +6,9 @@
 //! 2. the project root's `AGENTS.md`, `CLAUDE.md` and `.io/CLAUDE.md`;
 //! 3. the same files in each directory between the root and the working
 //!    directory (when io is started from a subdirectory);
-//! 4. `CLAUDE.local.md` at the root — personal notes, kept out of version control.
+//! 4. `.io/MEMORY.md` (notes the agent saved with the `remember` tool; the
+//!    user-wide `~/.io/MEMORY.md` loads with step 1) and `CLAUDE.local.md` at
+//!    the root — personal notes, kept out of version control.
 //!
 //! A line may pull in another file with `@path/to/file` (relative to the
 //! importing file, or `~/…`/absolute). Imports nest up to five deep, skip code
@@ -96,6 +98,12 @@ pub fn discover(root: &Path, cwd: &Path, home: Option<&Path>) -> Vec<MemoryFile>
         for name in NAMES {
             add(dir.join(name), MemoryScope::User, home, &mut out);
         }
+        add(
+            crate::tools::remember::user_file(home),
+            MemoryScope::User,
+            home,
+            &mut out,
+        );
     }
     for name in NAMES {
         add(root.join(name), MemoryScope::Project, root, &mut out);
@@ -117,6 +125,13 @@ pub fn discover(root: &Path, cwd: &Path, home: Option<&Path>) -> Vec<MemoryFile>
             }
         }
     }
+    // Notes the agent saved with `remember`, then the user's personal notes.
+    add(
+        crate::tools::remember::project_file(root),
+        MemoryScope::Local,
+        root,
+        &mut out,
+    );
     add(
         root.join("CLAUDE.local.md"),
         MemoryScope::Local,
@@ -458,6 +473,26 @@ mod tests {
                 "AGENTS.md",
                 "CLAUDE.md",
                 ".io/CLAUDE.md",
+                "CLAUDE.local.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn notes_saved_by_the_agent_load_with_the_personal_files() {
+        let t = Tree::new();
+        t.write("home/.io/CLAUDE.md", "user rules");
+        t.write("home/.io/MEMORY.md", "- prefers tabs");
+        t.write("proj/CLAUDE.md", "claude");
+        t.write("proj/.io/MEMORY.md", "- uses pnpm");
+        t.write("proj/CLAUDE.local.md", "mine");
+        assert_eq!(
+            t.labels(""),
+            [
+                "~/.io/CLAUDE.md",
+                "~/.io/MEMORY.md",
+                "CLAUDE.md",
+                ".io/MEMORY.md",
                 "CLAUDE.local.md"
             ]
         );

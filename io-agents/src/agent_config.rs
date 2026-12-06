@@ -77,6 +77,15 @@ pub const TOOL_GUIDANCE: &str = indoc::indoc! {"
     Plan mode:
     - When plan mode is active you can only read and research. Finish by calling
       exit_plan_mode with your plan, and do not start editing before the user approves it.
+
+    Delegating:
+    - spawn_agent hands a scoped task to a sub-agent. For independent read-only questions
+      (e.g. exploring several areas of the code), pass `tasks` to run up to four at once.
+
+    Remembering:
+    - remember saves a short, durable fact for future sessions: a preference the user
+      stated, or a project convention you had to discover. Not for task progress or
+      anything already in the memory files.
 "};
 
 impl AgentConfig {
@@ -107,7 +116,14 @@ mod tests {
         let build = builtin::by_id("build").unwrap();
         let prompt = build.full_system_prompt();
         assert!(prompt.starts_with(build.system_prompt.trim_end()));
-        for tool in ["todo_write", "multi_edit", "exit_plan_mode", "web_search"] {
+        for tool in [
+            "todo_write",
+            "multi_edit",
+            "exit_plan_mode",
+            "web_search",
+            "spawn_agent",
+            "remember",
+        ] {
             assert!(prompt.contains(tool), "guidance should mention {tool}");
         }
         let explore = builtin::by_id("explore").unwrap();

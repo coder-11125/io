@@ -61,6 +61,163 @@ pub fn list_line(s: &SessionSummary) -> String {
     .to_string()
 }
 
+/// One session in the fork tree: how deep it sits and the line drawn for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeRow {
+    pub id: SessionId,
+    pub depth: usize,
+    /// `├─ ` / `└─ ` connectors (with the indentation of the levels above).
+    pub prefix: String,
+}
+
+/// Lay `sessions` out as a forest: each session under the one it was forked
+/// from (when that one is in the list), roots newest first and forks oldest
+/// first, depth-first.
+pub fn tree_rows(sessions: &[SessionSummary]) -> Vec<TreeRow> {
+    let known = |id: &SessionId| sessions.iter().any(|s| s.id == *id);
+    let children = |parent: SessionId| {
+        let mut kids: Vec<&SessionSummary> = sessions
+            .iter()
+            .filter(|s| s.parent == Some(parent))
+            .collect();
+        kids.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        kids
+    };
+    let mut roots: Vec<&SessionSummary> = sessions
+        .iter()
+        .filter(|s| s.parent.as_ref().is_none_or(|p| !known(p)))
+        .collect();
+    roots.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+    let mut rows = Vec::new();
+    // (session, depth, indentation carried from ancestors, is last sibling)
+    let mut stack: Vec<(&SessionSummary, usize, String, bool)> = roots
+        .into_iter()
+        .rev()
+        .map(|s| (s, 0, String::new(), true))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some((s, depth, indent, last)) = stack.pop() {
+        if !seen.insert(s.id) {
+            continue; // a cycle in hand-edited data; never loop
+        }
+        let prefix = if depth == 0 {
+            String::new()
+        } else {
+            format!("{indent}{}", if last { "└─ " } else { "├─ " })
+        };
+        rows.push(TreeRow {
+            id: s.id,
+            depth,
+            prefix,
+        });
+        let child_indent = if depth == 0 {
+            String::new()
+        } else {
+            format!("{indent}{}", if last { "   " } else { "│  " })
+        };
+        let kids = children(s.id);
+        let n = kids.len();
+        for (i, kid) in kids.into_iter().enumerate().rev() {
+            stack.push((kid, depth + 1, child_indent.clone(), i + 1 == n));
+        }
+    }
+    rows
+}
+
+/// The rows of the one tree that contains `current` (its root and every
+/// fork below it), or nothing if `current` is not in the list.
+pub fn family_rows(sessions: &[SessionSummary], current: SessionId) -> Vec<TreeRow> {
+    let rows = tree_rows(sessions);
+    let Some(at) = rows.iter().position(|r| r.id == current) else {
+        return Vec::new();
+    };
+    let start = rows[..=at].iter().rposition(|r| r.depth == 0).unwrap_or(0);
+    let end = rows[start + 1..]
+        .iter()
+        .position(|r| r.depth == 0)
+        .map_or(rows.len(), |p| start + 1 + p);
+    rows[start..end].to_vec()
+}
+
+/// `io session tree`: every stored session, forks under their parents.
+pub fn tree_lines(sessions: &[SessionSummary], current: Option<SessionId>) -> Vec<String> {
+    tree_rows(sessions)
+        .iter()
+        .filter_map(|row| {
+            let s = sessions.iter().find(|s| s.id == row.id)?;
+            let mark = if Some(row.id) == current { "● " } else { "" };
+            let fork = s
+                .forked_at
+                .map(|n| format!(" · forked after turn {n}"))
+                .unwrap_or_default();
+            Some(format!(
+                "{}{mark}{}  {} · {} turn{}{fork}",
+                row.prefix,
+                short_id(s.id),
+                s.title(),
+                s.turns,
+                if s.turns == 1 { "" } else { "s" }
+            ))
+        })
+        .collect()
+}
+
+/// `/branches`: pick a session from the fork tree `current` belongs to.
+/// `Ok(None)` when it has no forks (nothing to choose); backing out is a
+/// [`picker::Dismissed`] error.
+pub fn pick_branch(store: &SessionStore, current: SessionId) -> anyhow::Result<Option<SessionId>> {
+    let sessions = store.list_sessions()?;
+    let rows = family_rows(&sessions, current);
+    if rows.len() < 2 {
+        return Ok(None);
+    }
+    let labels: Vec<(String, String)> = rows
+        .iter()
+        .filter_map(|row| {
+            let s = sessions.iter().find(|s| s.id == row.id)?;
+            let mark = if row.id == current { "● " } else { "" };
+            let fork = s
+                .forked_at
+                .map(|n| format!(" · forked after turn {n}"))
+                .unwrap_or_default();
+            Some((
+                format!("{}{mark}{}", row.prefix, s.title()),
+                format!(
+                    "{} turn{}{fork} · {}",
+                    s.turns,
+                    if s.turns == 1 { "" } else { "s" },
+                    short_id(s.id)
+                ),
+            ))
+        })
+        .collect();
+    let items: Vec<(&str, &str)> = labels
+        .iter()
+        .map(|(l, h)| (l.as_str(), h.as_str()))
+        .collect();
+    let at = rows.iter().position(|r| r.id == current);
+    println!();
+    let i = picker::pick_with_hint(&items, at)?;
+    Ok(Some(rows[i].id))
+}
+
+/// The prompt of an undone turn, as it goes back into the input box: the
+/// text the user typed, without the `@file` contents and image notes that
+/// were added to it before it was sent.
+pub fn undo_seed(user_message: &str) -> String {
+    let mut text = user_message;
+    if text.ends_with(" image(s) were attached to this message]") {
+        if let Some(at) = text.rfind("\n\n[") {
+            text = &text[..at];
+        }
+    }
+    if let Some(at) = text.find("\n\n<file path=\"") {
+        text = &text[..at];
+    }
+    text.trim().to_string()
+}
+
 /// Let the user pick a stored session. `Ok(None)` if they back out or there
 /// are none. The session `skip` (the current one) is left out.
 pub fn pick_session(store: &SessionStore, skip: SessionId) -> anyhow::Result<Option<SessionId>> {
@@ -292,6 +449,74 @@ mod tests {
         assert!(!lines.contains(&"  > q2".to_string()));
         assert!(replay_lines(&turns, 10)[0].starts_with("  > q1"));
         assert!(replay_lines(&[], 3).is_empty());
+    }
+
+    fn summary(id: SessionId, parent: Option<SessionId>, created: &str) -> SessionSummary {
+        SessionSummary {
+            id,
+            created_at: created.into(),
+            updated_at: created.into(),
+            name: Some(format!("s{created}")),
+            first_message: None,
+            turns: 2,
+            model: None,
+            parent,
+            forked_at: parent.map(|_| 1),
+        }
+    }
+
+    #[test]
+    fn forks_are_drawn_under_their_parents() {
+        let (root, a, b, a1, other) = (
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+            SessionId::new(),
+        );
+        let list = vec![
+            summary(other, None, "1"),
+            summary(b, Some(root), "4"),
+            summary(a1, Some(a), "5"),
+            summary(root, None, "2"),
+            summary(a, Some(root), "3"),
+        ];
+        let rows = tree_rows(&list);
+        let order: Vec<SessionId> = rows.iter().map(|r| r.id).collect();
+        // Roots newest first; forks oldest first, depth-first.
+        assert_eq!(order, vec![root, a, a1, b, other]);
+        let prefixes: Vec<&str> = rows.iter().map(|r| r.prefix.as_str()).collect();
+        assert_eq!(prefixes, ["", "├─ ", "│  └─ ", "└─ ", ""]);
+
+        let family: Vec<SessionId> = family_rows(&list, a1).iter().map(|r| r.id).collect();
+        assert_eq!(family, vec![root, a, a1, b]);
+        assert_eq!(family_rows(&list, other).len(), 1);
+        assert!(family_rows(&list, SessionId::new()).is_empty());
+
+        let lines = tree_lines(&list, Some(a));
+        assert!(lines[1].starts_with("├─ ● "), "{}", lines[1]);
+        assert!(lines[1].contains("forked after turn 1"));
+    }
+
+    #[test]
+    fn a_fork_whose_parent_is_gone_is_a_root() {
+        let orphan = summary(SessionId::new(), Some(SessionId::new()), "1");
+        let rows = tree_rows(&[orphan]);
+        assert_eq!((rows.len(), rows[0].depth), (1, 0));
+    }
+
+    #[test]
+    fn undo_puts_back_only_what_was_typed() {
+        assert_eq!(undo_seed("fix it"), "fix it");
+        assert_eq!(
+            undo_seed("look at @a.rs\n\n<file path=\"a.rs\">\nfn x() {}\n</file>"),
+            "look at @a.rs"
+        );
+        assert_eq!(
+            undo_seed("what is this?\n\n[2 image(s) were attached to this message]"),
+            "what is this?"
+        );
+        assert_eq!(undo_seed("keep\n\n[this] text"), "keep\n\n[this] text");
     }
 
     #[tokio::test]

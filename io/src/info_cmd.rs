@@ -144,21 +144,33 @@ pub fn hooks_lines(config: &HooksConfig) -> Vec<String> {
     lines
 }
 
-pub fn agents_lines(current: &str) -> Vec<String> {
+/// `/agents`: the built-in and custom agents (`agents`, e.g. from
+/// `io_agents::custom::catalog`), full agents first.
+pub fn agents_lines(current: &str, agents: &[io_agents::AgentConfig]) -> Vec<String> {
+    let builtin: Vec<&str> = io_agents::all_agents().iter().map(|a| a.id).collect();
     let mut lines = vec!["Agents (Tab or /agent switches between the full ones):".to_string()];
     for kind in [true, false] {
-        for a in io_agents::all_agents()
-            .into_iter()
+        for a in agents
+            .iter()
             .filter(|a| (a.tool_access == io_agents::ToolAccess::All) == kind)
         {
+            let role = match (kind, builtin.contains(&a.id)) {
+                (true, true) => "full",
+                (false, true) => "sub-agent",
+                (true, false) => "full*",
+                (false, false) => "sub-agent*",
+            };
             lines.push(format!(
-                "  {}{:<10} {:<9} {}",
+                "  {}{:<10} {:<10} {}",
                 if a.id == current { "* " } else { "  " },
                 a.id,
-                if kind { "full" } else { "sub-agent" },
+                role,
                 a.description
             ));
         }
+    }
+    if agents.iter().any(|a| !builtin.contains(&a.id)) {
+        lines.push("  (* custom: .io/agents/*.md or ~/.io/agents/*.md)".to_string());
     }
     lines
 }
@@ -326,10 +338,27 @@ mod tests {
 
     #[test]
     fn agents_show_full_agents_first_and_mark_the_current_one() {
-        let lines = agents_lines("build");
+        let lines = agents_lines("build", &io_agents::all_agents());
         assert!(lines[1].contains("full"));
         assert!(lines.iter().any(|l| l.starts_with("  * build")));
         assert!(lines.iter().any(|l| l.contains("sub-agent")));
+        assert!(!lines.iter().any(|l| l.contains("custom")));
+    }
+
+    #[test]
+    fn custom_agents_are_marked() {
+        let mut agents = io_agents::all_agents();
+        agents.push(io_agents::AgentConfig {
+            id: "linter",
+            description: "Checks style",
+            tool_access: io_agents::ToolAccess::only(&["read"]),
+            ..io_agents::agent_by_id("explore").unwrap()
+        });
+        let lines = agents_lines("build", &agents);
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("linter") && l.contains("sub-agent*")));
+        assert!(lines.last().unwrap().contains("custom"));
     }
 
     #[test]

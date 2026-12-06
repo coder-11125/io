@@ -153,7 +153,23 @@ pub(crate) async fn build_agent(
     let memory = io_runtime::memory::SessionStore::new()?;
     let project_root = detect_project_root();
     let cwd = std::env::current_dir().unwrap_or_else(|_| project_root.clone());
+    let home = dirs::home_dir();
     let (project_context, memory_files) = io_runtime::instructions::load(&project_root, &cwd);
+    // The repo map rides along with the memory files (and so reaches
+    // sub-agents too).
+    let project_context = match (
+        project_context,
+        config
+            .session
+            .repo_map
+            .then(|| {
+                io_runtime::repomap::build(&project_root, io_runtime::repomap::DEFAULT_BUDGET_CHARS)
+            })
+            .flatten(),
+    ) {
+        (Some(ctx), Some(map)) => Some(format!("{ctx}\n\n{map}")),
+        (ctx, map) => ctx.or(map),
+    };
     // Hooks come from the global config only (see `io_runtime::hooks`) and
     // run in the project root.
     let hooks = io_runtime::Hooks::new(config.hooks.clone(), project_root.clone())
@@ -200,9 +216,14 @@ pub(crate) async fn build_agent(
         permissions.clone(),
         project_context.clone(),
     )
+    .with_agents(io_agents::custom::catalog(&project_root, home.as_deref()))
     .with_hooks(&hooks)
     .with_sandbox(sandbox.clone());
     tools.register(Box::new(spawn_tool));
+    tools.register(Box::new(io_runtime::tools::RememberTool::new(
+        &project_root,
+        home.as_deref(),
+    )));
     if let Some(policy) = sandbox {
         tools.register(Box::new(
             io_runtime::tools::BashTool::new().with_sandbox(policy),
@@ -231,7 +252,7 @@ pub(crate) async fn build_agent(
                 .unwrap_or_default(),
             io_runtime::output_style::prompt_for(
                 settings.output_style.as_deref(),
-                &io_runtime::output_style::discover(&project_root, dirs::home_dir().as_deref()),
+                &io_runtime::output_style::discover(&project_root, home.as_deref()),
             )
         ),
         project_context,
@@ -502,7 +523,25 @@ pub async fn run_interactive(
             )
             .await;
         }
-        let full_agents = io_agents::builtin::full_agents();
+        // Custom agents and commands are re-read every prompt, so a new or
+        // edited file in .io/agents or .io/commands is picked up right away.
+        let home = dirs::home_dir();
+        let root = detect_project_root();
+        let all_agents = io_agents::custom::catalog(&root, home.as_deref());
+        let full_agents: Vec<io_agents::AgentConfig> = all_agents
+            .iter()
+            .filter(|a| a.tool_access == io_agents::ToolAccess::All)
+            .cloned()
+            .collect();
+        let builtin_names: Vec<&str> = io_tui::SLASH_COMMANDS.iter().map(|(n, _)| *n).collect();
+        let custom_commands =
+            io_runtime::commands::discover(&root, home.as_deref(), &builtin_names);
+        io_tui::set_extra_slash_commands(
+            &custom_commands
+                .iter()
+                .map(|c| (format!("/{}", c.name), c.summary()))
+                .collect::<Vec<_>>(),
+        );
         let mut tab_current = full_agents
             .iter()
             .position(|a| a.id == current_agent.id)
@@ -561,7 +600,7 @@ pub async fn run_interactive(
                 .position(|a| a.id == current_agent.id)
                 .unwrap_or(0)
         {
-            if let Some(picked) = full_agents.into_iter().nth(tab_current) {
+            if let Some(picked) = full_agents.get(tab_current).cloned() {
                 current_agent = picked;
                 let sid = agent.session_id().await;
                 match build_agent(SessionChoice::Existing(sid), &current_agent, None).await {
@@ -583,9 +622,7 @@ pub async fn run_interactive(
         match input.as_str() {
             "/exit" | "/quit" | "/q" => break,
             "/help" => {
-                report(
-                    "/help",
-                    &[
+                let mut lines: Vec<String> = [
                     "Commands:",
                     "  /exit, /quit   Exit",
                     "  /help          Show this help",
@@ -593,6 +630,8 @@ pub async fn run_interactive(
                     "  /resume        Go back to an earlier session",
                     "  /rename <n>    Name this session",
                     "  /fork          Branch this session into a copy",
+                    "  /branches      This session's forks as a tree; pick one to switch",
+                    "  /undo          Undo the last turn (files back, prompt back in the box)",
                     "  /export [f]    Write this session to a Markdown file",
                     "  /agent         Switch agent mode",
                     "  /connect       Set up a provider interactively",
@@ -602,7 +641,9 @@ pub async fn run_interactive(
                     "  /config        Toggle session & permission settings",
                     "  /cost          Show API cost summary for current session",
                     "  /context       Fetch real context window, pricing, and tool support",
-                    "  /compact       Summarize and compress conversation history",
+                    "  /compact [N]   Summarize the conversation, keeping the last N turns as is",
+                    "  /pin [n]       Keep turn n (default: the last) word for word through /compact",
+                    "  /repomap       The symbol map of the source files (session.repo_map)",
                     "  /output-style  Change how the agent talks (concise, explanatory, …)",
                     "  /status        Version, model, mode, settings, rules, memory, MCP",
                     "  /context       Where the context window is going (/context refresh: re-fetch limits)",
@@ -633,7 +674,20 @@ pub async fn run_interactive(
                     "  !<cmd>         Run a shell command",
                     "  Shift+Tab      Cycle mode: default → accept edits → plan",
                     "  Ctrl+V         Attach an image from the clipboard (or @image.png)",
-                    ],
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+                if !custom_commands.is_empty() {
+                    lines.push(String::new());
+                    lines.push("Custom commands (.io/commands/*.md, ~/.io/commands/*.md):".into());
+                    for c in &custom_commands {
+                        lines.push(format!("  /{:<13} {}", c.name, c.summary()));
+                    }
+                }
+                report(
+                    "/help",
+                    &lines,
                     from_splash,
                     &line_buf,
                     &theme,
@@ -693,30 +747,137 @@ pub async fn run_interactive(
                 }
                 continue;
             }
-            "/compact" => {
-                match agent.compact().await {
-                    Ok(result) if result.turns_compacted == 0 => {
-                        let _ = notice(
-                            &line_buf,
-                            &theme,
-                            "Nothing to compact — session has no turns.",
-                        );
-                    }
-                    Ok(result) => {
-                        let _ = notice(
-                            &line_buf,
-                            &theme,
-                            &format!(
-                                "Compacted {} turn{} into a summary.",
-                                result.turns_compacted,
-                                if result.turns_compacted == 1 { "" } else { "s" }
-                            ),
-                        );
-                    }
-                    Err(e) => {
-                        let _ = notice(&line_buf, &theme, &format!("error: {e}"));
-                    }
+            _ if input == "/compact" || input.starts_with("/compact ") => {
+                let arg = input["/compact".len()..].trim();
+                let msg = match arg.parse::<usize>() {
+                    _ if arg.is_empty() => compact_message(agent.compact().await),
+                    Ok(keep) => compact_message(agent.compact_keeping(keep).await),
+                    Err(_) => "usage: /compact [number of recent turns to keep]".to_string(),
+                };
+                let _ = notice(&line_buf, &theme, &msg);
+                if from_splash && !notice_shown() {
+                    is_splash = true;
                 }
+                continue;
+            }
+            _ if input == "/pin" || input.starts_with("/pin ") => {
+                let arg = input["/pin".len()..].trim();
+                let turns = agent.session_turns().await.len();
+                let index = if arg.is_empty() {
+                    turns
+                        .checked_sub(1)
+                        .ok_or("Nothing to pin — the session has no turns.")
+                } else {
+                    match arg.parse::<usize>() {
+                        Ok(n) if n >= 1 => Ok(n - 1),
+                        _ => Err("usage: /pin [turn number]"),
+                    }
+                };
+                let msg = match index {
+                    Ok(i) => match agent.toggle_pin(i).await {
+                        Ok(true) => {
+                            format!("Pinned turn {} — /compact keeps it word for word.", i + 1)
+                        }
+                        Ok(false) => format!("Unpinned turn {}.", i + 1),
+                        Err(e) => format!("error: {e}"),
+                    },
+                    Err(usage) => usage.to_string(),
+                };
+                let _ = notice(&line_buf, &theme, &msg);
+                if from_splash && !notice_shown() {
+                    is_splash = true;
+                }
+                continue;
+            }
+            "/undo" => {
+                let turns = agent.session_turns().await;
+                let msg = match turns.last() {
+                    None => "Nothing to undo — the session has no turns.".to_string(),
+                    Some(last) => match agent.rewind_to(turns.len() - 1).await {
+                        Ok(result) => {
+                            seed = crate::session_cmd::undo_seed(&last.user_message);
+                            let mut msg = format!(
+                                "Undid the last turn: restored {} file(s).",
+                                result.files_restored.len()
+                            );
+                            if !result.files_skipped.is_empty() {
+                                msg.push_str(&format!(
+                                    " {} file(s) had no snapshot and were left as they are.",
+                                    result.files_skipped.len()
+                                ));
+                            }
+                            if last.tool_calls.iter().any(|c| c.tool_name == "bash") {
+                                msg.push_str(" Changes made by shell commands are not undone.");
+                            }
+                            if !seed.is_empty() {
+                                msg.push_str(" Its prompt is back in the input box.");
+                            }
+                            msg
+                        }
+                        Err(e) => format!("error: {e}"),
+                    },
+                };
+                let _ = notice(&line_buf, &theme, &msg);
+                // The prompt goes back into the full view's input box.
+                is_splash = false;
+                continue;
+            }
+            "/branches" => {
+                let current = agent.session_id().await;
+                let picked = io_runtime::memory::SessionStore::new()
+                    .and_then(|store| crate::session_cmd::pick_branch(&store, current));
+                let msg = match picked {
+                    Ok(Some(id)) if id == current => String::new(),
+                    Ok(Some(id)) => {
+                        agent.end_session("resume").await;
+                        session_gate().store(false, std::sync::atomic::Ordering::SeqCst);
+                        match build_agent(SessionChoice::Existing(id), &current_agent, None).await {
+                            Ok(new_agent) => {
+                                agent = new_agent;
+                                last_input_tokens = 0;
+                                let turns = agent.session_turns().await;
+                                show_replay(&turns, &line_buf, &theme)?;
+                                is_splash = false;
+                                format!("Switched to session {}", crate::session_cmd::short_id(id))
+                            }
+                            Err(e) => format!("error: {e}"),
+                        }
+                    }
+                    Ok(None) => "This session has no forks yet — /fork makes one.".to_string(),
+                    Err(e) if e.is::<picker::Dismissed>() => String::new(),
+                    Err(e) => format!("error: {e}"),
+                };
+                if !msg.is_empty() {
+                    let _ = notice(&line_buf, &theme, &msg);
+                }
+                if from_splash && is_splash && !notice_shown() {
+                    is_splash = true;
+                }
+                continue;
+            }
+            "/repomap" => {
+                let enabled = io_runtime::config::Config::load()
+                    .map(|c| c.session.repo_map)
+                    .unwrap_or(false);
+                let mut lines = vec![if enabled {
+                    "The model gets this map with the memory files (session.repo_map = true)."
+                        .to_string()
+                } else {
+                    "Not sent to the model — turn it on with /config or \
+                     `io config set session.repo_map true`."
+                        .to_string()
+                }];
+                lines.push(String::new());
+                match io_runtime::repomap::build(&root, io_runtime::repomap::DEFAULT_BUDGET_CHARS) {
+                    Some(map) => lines.extend(map.lines().map(str::to_string)),
+                    None => lines.push("No source files with recognised symbols here.".into()),
+                }
+                let _ = io_tui::pager::show(&lines, "repo map");
+                let _ = crossterm::execute!(
+                    std::io::stdout(),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+                );
+                let _ = render_scroll_view(&line_buf.lock().unwrap(), 0, &theme, PROMPT_BAR_HEIGHT);
                 if from_splash && !notice_shown() {
                     is_splash = true;
                 }
@@ -801,7 +962,7 @@ pub async fn run_interactive(
                 continue;
             }
             "/agent" => {
-                match agent::run(current_agent.id) {
+                match agent::run(current_agent.id, full_agents.clone()) {
                     Ok(new_config) => {
                         current_agent = new_config;
                         let sid = agent.session_id().await;
@@ -1130,7 +1291,7 @@ pub async fn run_interactive(
                             .map(|c| c.hooks)
                             .unwrap_or_default(),
                     ),
-                    "/agents" => info_cmd::agents_lines(current_agent.id),
+                    "/agents" => info_cmd::agents_lines(current_agent.id, &all_agents),
                     "/todos" => info_cmd::todos_lines(&agent.session_turns().await),
                     "/bug" => info_cmd::bug_lines(
                         env!("CARGO_PKG_VERSION"),
@@ -1414,7 +1575,13 @@ pub async fn run_interactive(
             _ => {}
         }
 
-        let (mut prompt, images) = resolve_at_mentions_with_images(&input);
+        // A custom command stands for its prompt; `@file` mentions in the
+        // expanded text are resolved like typed ones.
+        let source = match io_runtime::commands::find(&input, &custom_commands) {
+            Some((command, args)) => io_runtime::commands::expand(command, args),
+            None => input.clone(),
+        };
+        let (mut prompt, images) = resolve_at_mentions_with_images(&source);
         if input == "/init" {
             prompt = io_runtime::instructions::INIT_PROMPT.to_string();
         } else if let Some(expanded) = crate::git_prompts::expand(&input) {
@@ -1729,6 +1896,31 @@ async fn status_report(
             .map(|f| f.label)
             .collect(),
     })
+}
+
+/// What `/compact` reports.
+fn compact_message(result: anyhow::Result<io_runtime::CompactResult>) -> String {
+    match result {
+        Ok(r) if r.turns_compacted == 0 && r.turns_kept == 0 => {
+            "Nothing to compact — session has no turns.".to_string()
+        }
+        Ok(r) if r.turns_compacted == 0 => format!(
+            "Nothing to compact — all {} turn(s) are pinned or among the ones to keep.",
+            r.turns_kept
+        ),
+        Ok(r) => {
+            let mut msg = format!(
+                "Compacted {} turn{} into a summary.",
+                r.turns_compacted,
+                if r.turns_compacted == 1 { "" } else { "s" }
+            );
+            if r.turns_kept > 0 {
+                msg.push_str(&format!(" Kept {} as they were.", r.turns_kept));
+            }
+            msg
+        }
+        Err(e) => format!("error: {e}"),
+    }
 }
 
 /// Set once a command has put text on screen this iteration. A command run

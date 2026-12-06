@@ -177,6 +177,8 @@ enum SessionAction {
     Fork {
         id: String,
     },
+    /// Show sessions as a tree, forks under the session they came from
+    Tree,
 }
 
 #[derive(Subcommand)]
@@ -336,11 +338,22 @@ async fn handle_session(action: SessionAction) -> anyhow::Result<()> {
         }
         SessionAction::Fork { id } => {
             let mut session = store.load_session(session_cmd::resolve_id(&store, &id)?)?;
+            session.metadata.parent = Some(session.id);
+            session.metadata.forked_at = Some(session.turns.len());
             session.id = SessionId::new();
             session.updated_at = chrono::Utc::now();
             session.metadata.name = session.metadata.name.map(|n| format!("{n} (fork)"));
             store.save_session(&session).await?;
             println!("{}", session.id);
+        }
+        SessionAction::Tree => {
+            let sessions = store.list_sessions()?;
+            if sessions.is_empty() {
+                println!("No sessions found.");
+            }
+            for line in session_cmd::tree_lines(&sessions, None) {
+                println!("{line}");
+            }
         }
     }
     Ok(())

@@ -6,7 +6,7 @@ use io_runtime::tools::ToolImage;
 use io_tui::render::{
     draw_prompt_bar, handle_resize_with_height, render_scroll_view, PROMPT_BAR_HEIGHT,
 };
-use io_tui::SLASH_COMMANDS;
+use io_tui::slash_commands;
 use std::io::Write;
 
 pub const MAX_AT_FILE_BYTES: usize = 100 * 1024;
@@ -143,7 +143,7 @@ pub fn filter_slash_commands(buf: &str) -> Vec<usize> {
         return vec![];
     }
     let lower = buf.to_ascii_lowercase();
-    SLASH_COMMANDS
+    slash_commands()
         .iter()
         .enumerate()
         .filter(|(_, (name, _))| name.starts_with(&lower))
@@ -343,15 +343,16 @@ pub fn draw_slash_popup(
 
     let n = matches.len().min(MAX_POPUP_ROWS as usize);
     let (w, h) = crossterm::terminal::size()?;
+    let commands = slash_commands();
 
     let name_w = matches
         .iter()
-        .map(|&i| SLASH_COMMANDS[i].0.len())
+        .map(|&i| commands[i].0.len())
         .max()
         .unwrap_or(0);
     let desc_w = matches
         .iter()
-        .map(|&i| SLASH_COMMANDS[i].1.len())
+        .map(|&i| commands[i].1.len())
         .max()
         .unwrap_or(0);
     let content_w = 1 + 1 + name_w + 2 + desc_w + 1;
@@ -384,7 +385,7 @@ pub fn draw_slash_popup(
     let start = slash_window_start(matches.len(), n, selected);
     for (i, &idx) in matches[start..start + n].iter().enumerate() {
         let row = top_row + 1 + i as u16;
-        let (name, desc) = SLASH_COMMANDS[idx];
+        let (name, desc) = commands[idx];
         let is_sel = selected == Some(start + i);
         let indicator = if is_sel { "▶" } else { " " };
         let pad = " ".repeat(name_w - name.len() + 2);
@@ -895,7 +896,7 @@ pub fn tui_read_line(
                         }
                         if let Some(s) = slash_selected {
                             if s < slash_matches.len() {
-                                buf = SLASH_COMMANDS[slash_matches[s]].0.to_string();
+                                buf = slash_commands()[slash_matches[s]].0.to_string();
                                 cursor = buf.len();
                                 paste_block = None;
                             }
@@ -1511,7 +1512,7 @@ pub fn splash_read_line(
                     (KeyCode::Enter, _) => {
                         if let Some(s) = slash_selected {
                             if s < slash_matches.len() {
-                                buf = SLASH_COMMANDS[slash_matches[s]].0.to_string();
+                                buf = slash_commands()[slash_matches[s]].0.to_string();
                                 cursor = buf.len();
                             }
                         }

@@ -84,6 +84,25 @@ fn is_mcp_tool(name: &str) -> bool {
     name.starts_with("mcp__")
 }
 
+/// The sub-agent ids a `spawn_agent` call asks for: its `agent_id`, or every
+/// `agent_id` in `tasks` (several sub-agents at once). Session approvals for
+/// `spawn_agent` are per agent id, so a call is approved only when each of
+/// these is.
+pub fn spawn_agent_ids(input: &serde_json::Value) -> Vec<String> {
+    if let Some(tasks) = input.get("tasks").and_then(|v| v.as_array()) {
+        return tasks
+            .iter()
+            .filter_map(|t| t.get("agent_id").and_then(|v| v.as_str()))
+            .map(str::to_string)
+            .collect();
+    }
+    input
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .map(|id| vec![id.to_string()])
+        .unwrap_or_default()
+}
+
 /// Tools that reach the network. They share the `allow_network_fetch` knob.
 fn is_network_tool(name: &str) -> bool {
     matches!(name, "fetch" | "web_search")
@@ -266,6 +285,8 @@ impl PermissionChecker {
             } else {
                 PermissionLevel::Prompt
             }),
+            // Saving a memory note writes a file, and plan mode is read-only.
+            "remember" => Some(PermissionLevel::Deny),
             "bash" => match input.get("command").and_then(|v| v.as_str()) {
                 // Only provably read-only commands: no redirection, no
                 // expansions, and classified safe by the analyzer.
@@ -412,14 +433,18 @@ impl PermissionChecker {
                             }
                         }
                     } else if tool_name == "spawn_agent" {
-                        // spawn_agent: per-agent-id approval, no blanket "always allow"
-                        if let Some(agent_id) = input.get("agent_id").and_then(|v| v.as_str()) {
-                            if session_allow.contains(&SessionApproval {
-                                tool_name: tool_name.to_string(),
-                                command: Some(agent_id.to_string()),
-                            }) {
-                                return PermissionLevel::Allow;
-                            }
+                        // spawn_agent: per-agent-id approval, no blanket "always
+                        // allow"; several at once need every one approved.
+                        let ids = spawn_agent_ids(input);
+                        if !ids.is_empty()
+                            && ids.iter().all(|id| {
+                                session_allow.contains(&SessionApproval {
+                                    tool_name: tool_name.to_string(),
+                                    command: Some(id.clone()),
+                                })
+                            })
+                        {
+                            return PermissionLevel::Allow;
                         }
                     } else {
                         // Other tools: blanket approval
@@ -1242,6 +1267,50 @@ mod tests {
             checker.decide_tool("spawn_agent", &security),
             PermissionLevel::Prompt,
             "different agent_id must not be covered by the explore approval"
+        );
+    }
+
+    #[test]
+    fn parallel_spawns_need_every_agent_approved() {
+        let checker = PermissionChecker::new("prompt");
+        let both = serde_json::json!({"tasks": [
+            {"agent_id": "explore", "task": "a"},
+            {"agent_id": "review", "task": "b"}
+        ]});
+        assert_eq!(
+            spawn_agent_ids(&both),
+            vec!["explore".to_string(), "review".to_string()]
+        );
+        checker.allow_for_session("spawn_agent", Some("explore"));
+        assert_eq!(
+            checker.decide_tool("spawn_agent", &both),
+            PermissionLevel::Prompt,
+            "one approved agent must not cover the other"
+        );
+        checker.allow_for_session("spawn_agent", Some("review"));
+        assert_eq!(
+            checker.decide_tool("spawn_agent", &both),
+            PermissionLevel::Allow
+        );
+        // An empty list approves nothing.
+        assert_eq!(
+            checker.decide_tool("spawn_agent", &serde_json::json!({"tasks": []})),
+            PermissionLevel::Prompt
+        );
+    }
+
+    #[test]
+    fn remember_asks_and_plan_mode_refuses_it() {
+        let note = serde_json::json!({"note": "use tabs"});
+        let checker = PermissionChecker::new("agent");
+        assert_eq!(
+            checker.decide_tool("remember", &note),
+            PermissionLevel::Prompt
+        );
+        let planning = PermissionChecker::new("allow").with_interaction_mode(InteractionMode::Plan);
+        assert_eq!(
+            planning.decide_tool("remember", &note),
+            PermissionLevel::Deny
         );
     }
 

@@ -88,7 +88,9 @@ impl SessionStore {
                     json_extract(data, '$.metadata.name'),
                     json_extract(data, '$.turns[0].user_message'),
                     json_array_length(data, '$.turns'),
-                    json_extract(data, '$.metadata.model')
+                    json_extract(data, '$.metadata.model'),
+                    json_extract(data, '$.metadata.parent'),
+                    json_extract(data, '$.metadata.forked_at')
              FROM sessions ORDER BY updated_at DESC LIMIT 50",
         )?;
 
@@ -97,6 +99,7 @@ impl SessionStore {
             let created: String = row.get(1)?;
             let updated: String = row.get(2)?;
             let first: Option<String> = row.get(4)?;
+            let parent: Option<String> = row.get(7)?;
             Ok(SessionSummary {
                 id: SessionId::from_str(&id).unwrap_or_default(),
                 created_at: created,
@@ -105,6 +108,8 @@ impl SessionStore {
                 first_message: first.map(|m| m.split_whitespace().collect::<Vec<_>>().join(" ")),
                 turns: row.get::<_, Option<i64>>(5)?.unwrap_or(0).max(0) as usize,
                 model: row.get(6)?,
+                parent: parent.and_then(|p| SessionId::from_str(&p).ok()),
+                forked_at: row.get::<_, Option<i64>>(8)?.map(|n| n.max(0) as usize),
             })
         })?;
 
@@ -131,6 +136,10 @@ pub struct SessionSummary {
     pub first_message: Option<String>,
     pub turns: usize,
     pub model: Option<String>,
+    /// The session this one was forked from.
+    pub parent: Option<SessionId>,
+    /// How many turns the parent had at the fork.
+    pub forked_at: Option<usize>,
 }
 
 impl SessionSummary {
@@ -194,6 +203,22 @@ mod tests {
         assert!(u.title().starts_with("long long") && u.title().ends_with('…'));
         let e = find(empty.id);
         assert_eq!((e.title().as_str(), e.turns), ("(empty session)", 0));
+    }
+
+    #[tokio::test]
+    async fn summaries_carry_the_fork_parent() {
+        let store = store();
+        let parent = Session::new("m".into(), "p".into());
+        store.save_session(&parent).await.unwrap();
+        let mut child = Session::new("m".into(), "p".into());
+        child.metadata.parent = Some(parent.id);
+        child.metadata.forked_at = Some(3);
+        store.save_session(&child).await.unwrap();
+        let list = store.list_sessions().unwrap();
+        let c = list.iter().find(|s| s.id == child.id).unwrap();
+        assert_eq!((c.parent, c.forked_at), (Some(parent.id), Some(3)));
+        let p = list.iter().find(|s| s.id == parent.id).unwrap();
+        assert_eq!((p.parent, p.forked_at), (None, None));
     }
 
     #[tokio::test]
