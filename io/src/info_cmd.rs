@@ -27,6 +27,10 @@ pub struct Status<'a> {
     pub mcp: (usize, usize),
     pub sandbox: &'a str,
     pub memory_files: Vec<String>,
+    /// `[router]` routes, one line each.
+    pub routes: Vec<String>,
+    /// The CI watch.
+    pub ci: String,
 }
 
 pub fn status_lines(s: &Status) -> Vec<String> {
@@ -63,6 +67,15 @@ pub fn status_lines(s: &Status) -> Vec<String> {
         format!("  Memory:       {}", list(&s.memory_files)),
         format!("  MCP:          {} server(s), {} tool(s)", s.mcp.0, s.mcp.1),
         format!("  Sandbox:      {}", s.sandbox),
+        format!(
+            "  Routing:      {}",
+            if s.routes.is_empty() {
+                "everything on the main model".to_string()
+            } else {
+                s.routes.join("\n                ")
+            }
+        ),
+        format!("  CI watch:     {}", s.ci),
     ]
 }
 
@@ -457,6 +470,11 @@ mod tests {
             mcp: (2, 7),
             sandbox: "off",
             memory_files: vec!["CLAUDE.md".into()],
+            routes: vec![
+                "compact → anthropic/small".into(),
+                "agent explore → groq/x".into(),
+            ],
+            ci: "PR #4: 2 of 5 checks running".into(),
         });
         let text = lines.join("\n");
         for needle in [
@@ -467,6 +485,8 @@ mod tests {
             "Settings:     none",
             "Memory:       CLAUDE.md",
             "2 server(s), 7 tool(s)",
+            "Routing:      compact → anthropic/small\n                agent explore → groq/x",
+            "CI watch:     PR #4: 2 of 5 checks running",
         ] {
             assert!(text.contains(needle), "missing {needle:?} in\n{text}");
         }

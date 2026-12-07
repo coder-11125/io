@@ -79,30 +79,7 @@ pub(crate) fn detect_project_root() -> std::path::PathBuf {
 // ── Config helpers ─────────────────────────────────────────────────────────────
 
 fn apply_model_spec(config: &mut io_runtime::config::Config, spec: &str) {
-    let (provider, model) = match spec.split_once('/') {
-        Some((p, m)) => (p, Some(m)),
-        None => (spec, None),
-    };
-    config.provider.default = provider.to_string();
-    let Some(m) = model else { return };
-    let m = m.to_string();
-    let p = &mut config.provider;
-    match provider {
-        "openai" => p.openai.get_or_insert_with(Default::default).model = m,
-        "anthropic" => p.anthropic.get_or_insert_with(Default::default).model = m,
-        "gemini" => p.gemini.get_or_insert_with(Default::default).model = m,
-        "groq" => p.groq.get_or_insert_with(Default::default).model = m,
-        "ollama" => p.ollama.get_or_insert_with(Default::default).model = m,
-        "azure" => p.azure.get_or_insert_with(Default::default).deployment = m,
-        "bedrock" => p.bedrock.get_or_insert_with(Default::default).model = m,
-        "mistral" => p.mistral.get_or_insert_with(Default::default).model = m,
-        "deepseek" => p.deepseek.get_or_insert_with(Default::default).model = m,
-        "openrouter" => p.openrouter.get_or_insert_with(Default::default).model = m,
-        "xai" => p.xai.get_or_insert_with(Default::default).model = m,
-        "opencode_go" => p.opencode_go.get_or_insert_with(Default::default).model = m,
-        "opencode_zen" => p.opencode_zen.get_or_insert_with(Default::default).model = m,
-        _ => {}
-    }
+    config.apply_model_spec(spec);
 }
 
 // ── Agent construction ─────────────────────────────────────────────────────────
@@ -137,6 +114,11 @@ pub(crate) async fn build_agent(
     model_override: Option<&str>,
 ) -> anyhow::Result<io_runtime::Agent> {
     let mut config = io_runtime::config::Config::load()?;
+    // A `[router.agents]` entry for this (full) agent picks its model; an
+    // explicit --model beats it.
+    if let Some(spec) = config.router.agents.get(agent_config.id).cloned() {
+        apply_model_spec(&mut config, &spec);
+    }
     if let Some(spec) = model_override {
         apply_model_spec(&mut config, spec);
     }
@@ -152,6 +134,7 @@ pub(crate) async fn build_agent(
         .provider
         .pricing_override_for(&config.provider.default);
     let provider = io_runtime::provider::create_provider(&config, &keys)?;
+    let router = std::sync::Arc::new(io_runtime::router::Router::new(&config, keys.clone()));
     let memory = io_runtime::memory::SessionStore::new()?;
     let project_root = detect_project_root();
     let cwd = std::env::current_dir().unwrap_or_else(|_| project_root.clone());
@@ -223,8 +206,12 @@ pub(crate) async fn build_agent(
     let mut tools = io_runtime::tools::default_registry();
     // `fetch` answers a `prompt` about a page by running a one-shot
     // completion with the session's own model.
+    let fetch_model = router
+        .for_job(io_runtime::router::Job::Fetch)
+        .map(|r| r.provider)
+        .unwrap_or_else(|| provider.clone());
     tools.register(Box::new(
-        io_runtime::tools::FetchTool::new().with_extractor(provider.clone()),
+        io_runtime::tools::FetchTool::new().with_extractor(fetch_model),
     ));
     let spawn_tool = io_runtime::SpawnAgentTool::new(
         provider.clone(),
@@ -235,7 +222,8 @@ pub(crate) async fn build_agent(
     )
     .with_agents(io_agents::custom::catalog(&project_root, home.as_deref()))
     .with_hooks(&hooks)
-    .with_sandbox(sandbox.clone());
+    .with_sandbox(sandbox.clone())
+    .with_router(Some(router.clone()));
     tools.register(Box::new(spawn_tool));
     tools.register(Box::new(io_runtime::tools::RememberTool::new(
         &project_root,
@@ -296,7 +284,12 @@ pub(crate) async fn build_agent(
         project_root,
         io_runtime::instructions::loaded_set(&memory_files),
     )
-    .with_thinking(config.thinking.clone()))
+    .with_thinking(config.thinking.clone())
+    .with_compact_model(
+        router
+            .for_job(io_runtime::router::Job::Compact)
+            .map(|r| r.provider),
+    ))
 }
 
 // ── Permission dialogs ─────────────────────────────────────────────────────────
@@ -675,6 +668,33 @@ pub async fn run_interactive(
             .position(|a| a.id == current_agent.id)
             .unwrap_or(0);
 
+        // A CI watch that finished: report it, and offer (or send) the fix.
+        if let Some(outcome) = crate::ci::take_outcome() {
+            let mut lines = outcome.lines.clone();
+            if outcome.fix_prompt.is_some() {
+                if outcome.auto_fix {
+                    lines.push("Sending the failures to the agent (ci.auto_fix).".to_string());
+                    pending_inputs.push_back("/ci fix".to_string());
+                } else if seed.trim().is_empty() {
+                    lines.push(
+                        "Press Enter to have the agent fix it (the prompt carries the failing logs)."
+                            .to_string(),
+                    );
+                    seed = "/ci fix".to_string();
+                } else {
+                    lines.push("Type /ci fix to have the agent fix it.".to_string());
+                }
+            }
+            if is_splash {
+                is_splash = false;
+                crossterm::execute!(
+                    std::io::stdout(),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+                )?;
+            }
+            let _ = notice(&line_buf, &theme, &lines.join("\n"));
+        }
+
         let from_splash = is_splash;
         NOTICE_SHOWN.store(false, std::sync::atomic::Ordering::Relaxed);
         let input = if let Some(next) = pending_inputs.pop_front() {
@@ -713,7 +733,14 @@ pub async fn run_interactive(
                 &history,
                 &std::mem::take(&mut seed),
             ) {
-                Ok(Some(s)) => s,
+                Ok(Some(s)) => match s.strip_prefix(crate::input::WAKE_MARKER) {
+                    // Woken by a background job: keep what was typed.
+                    Some(typed) => {
+                        seed = typed.to_string();
+                        continue;
+                    }
+                    None => s,
+                },
                 Ok(None) => break,
                 Err(e) => {
                     let _ = notice(&line_buf, &theme, &format!("error: {e}"));
@@ -746,6 +773,13 @@ pub async fn run_interactive(
             continue;
         }
         history.push(&input);
+
+        // `/ci fix` stands for the prompt the last failed CI watch built.
+        let mut ci_fix_prompt = if input == "/ci fix" {
+            crate::ci::take_fix_prompt()
+        } else {
+            None
+        };
 
         match input.as_str() {
             "/exit" | "/quit" | "/q" => break,
@@ -1194,7 +1228,24 @@ pub async fn run_interactive(
                         let sid = agent.session_id().await;
                         match build_agent(SessionChoice::Existing(sid), &current_agent, None).await
                         {
-                            Ok(new_agent) => agent = new_agent,
+                            Ok(new_agent) => {
+                                agent = new_agent;
+                                // A router entry for this agent outranks the
+                                // default model just picked: say so.
+                                if let Some(spec) = io_runtime::config::Config::load()
+                                    .ok()
+                                    .and_then(|c| c.router.agents.get(current_agent.id).cloned())
+                                {
+                                    let _ = notice(
+                                        &line_buf,
+                                        &theme,
+                                        &format!(
+                                            "The {} agent stays on {spec} ([router.agents] in config.toml); the new model applies to the other agents.",
+                                            current_agent.id
+                                        ),
+                                    );
+                                }
+                            }
                             Err(e) => {
                                 let _ = notice(
                                     &line_buf,
@@ -1581,6 +1632,35 @@ pub async fn run_interactive(
                 }
                 continue;
             }
+            _ if (input == "/ci" || input.starts_with("/ci ")) && ci_fix_prompt.is_none() => {
+                let arg = input["/ci".len()..].trim();
+                let msg = match arg {
+                    "status" => format!("CI watch: {}", crate::ci::status()),
+                    "stop" => {
+                        if crate::ci::stop() {
+                            "Stopped watching CI.".to_string()
+                        } else {
+                            "No CI watch is running.".to_string()
+                        }
+                    }
+                    "fix" => {
+                        "No CI failure to fix — /ci watches the branch's pull request.".to_string()
+                    }
+                    _ => {
+                        let config = io_runtime::config::Config::load().unwrap_or_default();
+                        let target = (!arg.is_empty()).then_some(arg);
+                        match crate::ci::start(target, config.ci, config.notifications).await {
+                            Ok(m) => m,
+                            Err(e) => format!("Can't watch CI: {e}"),
+                        }
+                    }
+                };
+                let _ = notice(&line_buf, &theme, &msg);
+                if from_splash && !notice_shown() {
+                    is_splash = true;
+                }
+                continue;
+            }
             "/timeline" => {
                 let turns = agent.session_turns().await;
                 let rows = crate::session_cmd::timeline_rows(&turns);
@@ -1852,7 +1932,10 @@ pub async fn run_interactive(
             None => input.clone(),
         };
         let (mut prompt, images) = resolve_at_mentions_with_images(&source);
-        if input == "/init" {
+        if let Some(fix) = ci_fix_prompt.take() {
+            // Not through @file resolution: CI logs are full of `@` tokens.
+            prompt = fix;
+        } else if input == "/init" {
             prompt = io_runtime::instructions::INIT_PROMPT.to_string();
         } else if let Some(expanded) = crate::git_prompts::expand(&input) {
             prompt = expanded;
@@ -1896,9 +1979,8 @@ pub async fn run_interactive(
 
         crate::stream::reset_meter();
         let turn_started = std::time::Instant::now();
-        let notifications = io_runtime::config::Config::load()
-            .map(|c| c.notifications)
-            .unwrap_or_default();
+        let turn_config = io_runtime::config::Config::load().unwrap_or_default();
+        let notifications = turn_config.notifications.clone();
         let notifications_after = notifications.clone();
         let mut turn_failed = false;
         let print_task = tokio::spawn(blink_and_print(
@@ -2097,6 +2179,21 @@ pub async fn run_interactive(
             }
             _ = esc_rx => {}
         }
+        // After `/pr`, watch the new pull request's checks.
+        if (input == "/pr" || input.starts_with("/pr "))
+            && turn_config.ci.watch_after_pr
+            && !turn_failed
+            && !cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let msg =
+                match crate::ci::start(None, turn_config.ci.clone(), notifications_after.clone())
+                    .await
+                {
+                    Ok(m) => m,
+                    Err(e) => format!("CI watch not started: {e}"),
+                };
+            push_line(&line_buf, format!("  {msg}"));
+        }
         // A long turn that ended while the user was elsewhere.
         let took = turn_started.elapsed().as_secs();
         if !cancel_flag.load(std::sync::atomic::Ordering::Relaxed)
@@ -2239,6 +2336,13 @@ async fn status_report(
         ),
         mcp: (mcp.states().len(), mcp.tool_count()),
         sandbox: &sandbox,
+        routes: config
+            .as_ref()
+            .map(|c| {
+                io_runtime::router::Router::new(c, io_runtime::config::KeyStore::load()).describe()
+            })
+            .unwrap_or_default(),
+        ci: crate::ci::status(),
         memory_files: io_runtime::instructions::discover(root, &cwd, home.as_deref())
             .into_iter()
             .map(|f| f.label)

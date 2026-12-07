@@ -59,6 +59,8 @@ pub struct SpawnAgentTool {
     sandbox: Option<crate::os_sandbox::SandboxPolicy>,
     /// The agents that can be spawned: built-ins plus any custom ones.
     agents: Vec<AgentConfig>,
+    /// Picks each sub-agent's model (`[router]`); the parent's when unset.
+    router: Option<Arc<crate::router::Router>>,
 }
 
 /// The tool description: what it does and which sub-agents exist.
@@ -169,7 +171,14 @@ impl SpawnAgentTool {
             hooks: Hooks::default(),
             sandbox: None,
             agents,
+            router: None,
         }
+    }
+
+    /// Choose sub-agents' models with `router` (see [`crate::router`]).
+    pub fn with_router(mut self, router: Option<Arc<crate::router::Router>>) -> Self {
+        self.router = router;
+        self
     }
 
     /// Offer these agents (e.g. built-ins plus the project's custom ones,
@@ -247,14 +256,20 @@ impl SpawnAgentTool {
             }
         }
 
-        let model_id = config
-            .suggested_model
-            .unwrap_or(self.model_id.as_str())
-            .to_string();
+        // `[router]` or the agent file's `model:` may pick another model;
+        // otherwise the sub-agent runs on the parent's.
+        let (provider, model_id) = match self
+            .router
+            .as_ref()
+            .and_then(|r| r.for_sub_agent(config.id, config.suggested_model))
+        {
+            Some(route) => (route.provider, route.model_id),
+            None => (self.provider.clone(), self.model_id.clone()),
+        };
 
         let cancel = self.cancel.lock().unwrap().clone();
         let agent = Agent::new(
-            self.provider.clone(),
+            provider,
             tools,
             store.clone(),
             // Inherit the parent's permission policy. Sub-agents cannot

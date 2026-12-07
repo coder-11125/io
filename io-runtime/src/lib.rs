@@ -20,6 +20,7 @@ pub mod redact;
 pub mod repomap;
 pub mod review;
 pub mod rewind;
+pub mod router;
 pub mod rules;
 pub mod sandbox;
 pub mod settings;

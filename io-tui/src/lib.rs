@@ -61,6 +61,10 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
         "Review file changes hunk by hunk and revert some: /changes [all | N turns]",
     ),
     (
+        "/ci",
+        "Watch this branch's pull request checks; /ci fix hands failures to the agent: /ci [PR | stop | status | fix]",
+    ),
+    (
         "/timeline",
         "This session turn by turn: tool calls, failures, edits; Enter opens a turn",
     ),

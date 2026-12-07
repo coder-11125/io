@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use io_runtime::types::SessionId;
 
 mod agent;
+mod ci;
 mod clipboard;
 mod config_cmd;
 mod connect;

@@ -544,6 +544,11 @@ fn clipboard_image_mention() -> Option<String> {
 /// the string is the text typed so far, to continue in the full prompt.
 pub const CONTINUE_MARKER: &str = "\u{1}continue:";
 
+/// Returned by the full prompt when something in the background (a finished
+/// CI watch) needs the REPL while the user is idle: the rest of the string
+/// is the text typed so far, to put back in the input box.
+pub const WAKE_MARKER: &str = "\u{1}wake:";
+
 /// Ctrl+R: incremental search through earlier prompts. Typing narrows the
 /// match, Ctrl+R steps to an older one, Enter takes it, Esc gives up.
 fn history_search(
@@ -658,6 +663,14 @@ pub fn tui_read_line(
     crossterm::execute!(std::io::stdout(), crossterm::cursor::Show)?;
 
     loop {
+        // Poll rather than block, so a finished background job can take
+        // over the idle prompt.
+        while !event::poll(std::time::Duration::from_millis(250))? {
+            if crate::ci::take_wake() {
+                crossterm::execute!(std::io::stdout(), DisableBracketedPaste)?;
+                return Ok(Some(format!("{WAKE_MARKER}{buf}")));
+            }
+        }
         let ev = event::read()?;
         io_tui::render::track_focus(&ev);
         match ev {

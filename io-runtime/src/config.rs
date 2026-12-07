@@ -25,6 +25,86 @@ pub struct Config {
     /// Desktop / webhook notifications for long turns and approvals.
     #[serde(default)]
     pub notifications: NotificationsConfig,
+    /// Which model does which job: sub-agents, compaction, page extraction,
+    /// per agent role (see `crate::router`).
+    #[serde(default)]
+    pub router: RouterConfig,
+    /// Watching a pull request's CI checks (`/ci`).
+    #[serde(default)]
+    pub ci: CiConfig,
+}
+
+/// Every provider id io knows.
+pub const PROVIDER_IDS: &[&str] = &[
+    "anthropic",
+    "openai",
+    "gemini",
+    "groq",
+    "ollama",
+    "azure",
+    "bedrock",
+    "mistral",
+    "deepseek",
+    "openrouter",
+    "xai",
+    "opencode_go",
+    "opencode_zen",
+];
+
+/// `[router]`: model specs (`provider/model`, `provider`, or a bare model on
+/// the session's provider) for jobs that don't need the main model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterConfig {
+    /// Every sub-agent `spawn_agent` starts, unless `agents` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_agents: Option<String>,
+    /// Summaries for `/compact` and auto-compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact: Option<String>,
+    /// `fetch` answering a `prompt` about a page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch: Option<String>,
+    /// Per agent id: sub-agents (`explore`, `review`, …) and full agents
+    /// (`build`, `plan`, …).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agents: std::collections::BTreeMap<String, String>,
+}
+
+/// `[ci]`: the CI watcher (`/ci`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiConfig {
+    /// Start watching the branch's pull request after a `/pr` turn.
+    #[serde(default = "default_true")]
+    pub watch_after_pr: bool,
+    /// Send the fix prompt as soon as checks fail, instead of leaving it in
+    /// the input box.
+    #[serde(default)]
+    pub auto_fix: bool,
+    /// Seconds between polls.
+    #[serde(default = "default_ci_poll")]
+    pub poll_seconds: u64,
+    /// Give up watching after this long.
+    #[serde(default = "default_ci_timeout")]
+    pub timeout_minutes: u64,
+}
+
+fn default_ci_poll() -> u64 {
+    30
+}
+
+fn default_ci_timeout() -> u64 {
+    60
+}
+
+impl Default for CiConfig {
+    fn default() -> Self {
+        Self {
+            watch_after_pr: true,
+            auto_fix: false,
+            poll_seconds: default_ci_poll(),
+            timeout_minutes: default_ci_timeout(),
+        }
+    }
 }
 
 fn default_theme() -> String {
@@ -67,7 +147,44 @@ fn default_provider() -> String {
     "openai".to_string()
 }
 
+/// `spec` as (provider, model): `provider/model`, `provider`, or a bare
+/// model (which may itself contain `/`, as OpenRouter names do) on
+/// `current`.
+pub fn split_model_spec(spec: &str, current: &str) -> (String, Option<String>) {
+    let spec = spec.trim();
+    if let Some((p, m)) = spec.split_once('/') {
+        if PROVIDER_IDS.contains(&p) && !m.is_empty() {
+            return (p.to_string(), Some(m.to_string()));
+        }
+    }
+    if PROVIDER_IDS.contains(&spec) {
+        return (spec.to_string(), None);
+    }
+    (current.to_string(), Some(spec.to_string()))
+}
+
 impl ProviderConfig {
+    /// Set the model of `provider`'s section (Azure: its deployment),
+    /// creating the section from defaults when absent.
+    pub fn set_model(&mut self, provider: &str, model: String) {
+        match provider {
+            "openai" => self.openai.get_or_insert_with(Default::default).model = model,
+            "anthropic" => self.anthropic.get_or_insert_with(Default::default).model = model,
+            "gemini" => self.gemini.get_or_insert_with(Default::default).model = model,
+            "groq" => self.groq.get_or_insert_with(Default::default).model = model,
+            "ollama" => self.ollama.get_or_insert_with(Default::default).model = model,
+            "azure" => self.azure.get_or_insert_with(Default::default).deployment = model,
+            "bedrock" => self.bedrock.get_or_insert_with(Default::default).model = model,
+            "mistral" => self.mistral.get_or_insert_with(Default::default).model = model,
+            "deepseek" => self.deepseek.get_or_insert_with(Default::default).model = model,
+            "openrouter" => self.openrouter.get_or_insert_with(Default::default).model = model,
+            "xai" => self.xai.get_or_insert_with(Default::default).model = model,
+            "opencode_go" => self.opencode_go.get_or_insert_with(Default::default).model = model,
+            "opencode_zen" => self.opencode_zen.get_or_insert_with(Default::default).model = model,
+            _ => {}
+        }
+    }
+
     /// Whether the provider is configured to authenticate via OAuth login
     /// instead of an API key.
     pub fn uses_oauth(&self, id: &str) -> bool {
@@ -834,6 +951,8 @@ impl Default for Config {
             thinking: ThinkingConfig::default(),
             security: SecurityConfig::default(),
             notifications: NotificationsConfig::default(),
+            router: RouterConfig::default(),
+            ci: CiConfig::default(),
         }
     }
 }
@@ -862,6 +981,16 @@ impl Default for PermissionConfig {
 }
 
 impl Config {
+    /// Point the session at `spec`: `provider/model`, a provider id (its
+    /// configured model), or a bare model name on the current provider.
+    pub fn apply_model_spec(&mut self, spec: &str) {
+        let (provider, model) = split_model_spec(spec, &self.provider.default);
+        self.provider.default = provider.clone();
+        if let Some(m) = model {
+            self.provider.set_model(&provider, m);
+        }
+    }
+
     pub fn load() -> anyhow::Result<Self> {
         let config_path = Self::config_path();
         if config_path.exists() {

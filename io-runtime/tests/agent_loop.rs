@@ -2266,6 +2266,79 @@ async fn read_only_sub_agents_run_side_by_side() {
 }
 
 #[tokio::test]
+async fn routed_sub_agents_and_compaction_use_their_own_model() {
+    let parent = MockProvider::new(vec![
+        tool_response(
+            "spawn_agent",
+            serde_json::json!({"agent_id": "explore", "task": "find the parser"}),
+        ),
+        text_response("parent done"),
+    ]);
+    let small = MockProvider::new(vec![
+        text_response("the parser is in src/parse.rs"),
+        text_response("the summary"),
+    ]);
+    let mut config = io_runtime::config::Config::default();
+    config.provider.default = "anthropic".into();
+    config.router.sub_agents = Some("claude-small".into());
+    config.router.compact = Some("claude-small".into());
+    let small_for_router = small.clone();
+    let router = Arc::new(io_runtime::router::Router::with_factory(
+        &config,
+        io_runtime::config::KeyStore::default(),
+        move |_, _| Ok(small_for_router.clone() as Arc<dyn CompletionModel>),
+    ));
+
+    let permissions = Arc::new(PermissionChecker::new("allow"));
+    let mut tools = default_registry();
+    tools.register(Box::new(
+        io_runtime::SpawnAgentTool::new(
+            parent.clone(),
+            "mock-model".to_string(),
+            1024,
+            permissions.clone(),
+            None,
+        )
+        .with_router(Some(router.clone())),
+    ));
+    let agent = Agent::new(
+        parent.clone(),
+        tools,
+        SessionStore::with_path(temp_path("io-test", ".db")).unwrap(),
+        permissions,
+        "You are a test agent.".to_string(),
+        None,
+        None,
+        "mock-model".to_string(),
+        1024,
+        false,
+        None,
+    )
+    .with_compact_model(
+        router
+            .for_job(io_runtime::router::Job::Compact)
+            .map(|r| r.provider),
+    );
+
+    assert_eq!(
+        agent.run_turn("where is the parser?").await.unwrap(),
+        "parent done"
+    );
+    // The sub-agent's one call went to the small model, not the parent's.
+    assert_eq!(parent.recorded_requests().len(), 2);
+    assert_eq!(small.recorded_requests().len(), 1);
+    assert!(last_user_text(&small.recorded_requests()[0]).contains("find the parser"));
+
+    agent.compact().await.unwrap();
+    assert_eq!(
+        small.recorded_requests().len(),
+        2,
+        "the summary is the small model's"
+    );
+    assert_eq!(parent.recorded_requests().len(), 2);
+}
+
+#[tokio::test]
 async fn sub_agents_that_change_files_cannot_run_in_parallel() {
     let provider = MockProvider::new(vec![
         tool_response(

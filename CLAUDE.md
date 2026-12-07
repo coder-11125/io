@@ -55,6 +55,7 @@ io/
 │       │                      #   fork tree (/branches, `io session tree`), undo_seed (/undo),
 │       │                      #   /timeline rows, /search hits + picker, transcript turn starts
 │       ├── notify.rs          # [notifications]: desktop / webhook on long turns and approvals
+│       ├── ci.rs              # /ci: gh pr checks polling, failure logs, fix prompt, prompt wake-up
 │       ├── info_cmd.rs        # /status /context /hooks /agents /todos /bug /terminal-setup reports
 │       ├── doctor.rs          # `io doctor` / /doctor
 │       ├── git_prompts.rs     # /review /commit /pr → prompts
@@ -95,6 +96,7 @@ io/
 │       ├── repomap.rs         # Repo map: regex symbol extraction, ranking, budget, cache
 │       ├── rewind.rs          # /rewind — restore files to an earlier point in the chat
 │       ├── review.rs          # /changes — changed files from snapshots, hunks (similar), partial revert
+│       ├── router.rs          # [router]: Router → Route (provider + model) per job / agent, cached
 │       ├── hooks.rs           # Lifecycle hooks: user shell commands around tool calls, prompts, turns
 │       ├── mcp/               # MCP client: config.rs (files, trust), transport.rs (stdio/HTTP/SSE JSON-RPC),
 │       │                      #   sse.rs, client.rs (McpClient), tool.rs (McpTool), mod.rs (McpManager)
@@ -759,6 +761,47 @@ silent stdin is abandoned after 3 s when a prompt argument exists.
   the script) / `notify-send`, else OSC 9 + bell; the webhook is a JSON POST
   spawned on the runtime with a 10 s timeout, failures only logged.
 
+**Model routing** (`router.rs`, `[router]` = `RouterConfig { sub_agents,
+compact, fetch, agents }`): specs are parsed by `config::split_model_spec` —
+`provider/model` when the prefix is in `config::PROVIDER_IDS`, a bare provider
+id, else a model on the session's provider (so OpenRouter-style `a/b` names
+stay whole); `Config::apply_model_spec` (also behind `--model`) and
+`ProviderConfig::set_model` apply them. `Router::new(&config, keys)` clones the
+session config and builds providers lazily through `create_provider`, cached
+per spec; `with_factory` injects a constructor for tests. `build_agent`
+applies `router.agents[<full agent id>]` before `--model`, makes one `Router`,
+gives `fetch` the `Job::Fetch` route, `Agent::with_compact_model` the
+`Job::Compact` one, and `SpawnAgentTool::with_router` the router. A sub-agent
+uses `router.agents[id]`, else its file's `model:` *forced onto the session's
+provider* (`"{session}/{model}"` — an agent file in a repository can never
+switch providers), else `router.sub_agents`, else the parent's provider; the
+route's `model_id` is passed to `Agent::new`, so pricing follows it. (Before
+this, `suggested_model` only relabelled the parent's model.) A route that
+can't be built is logged and falls back. `Router::describe` feeds the
+`/status` "Routing" line; `/model` warns when a router entry keeps the current
+agent on another model.
+
+**CI watcher** (`io/src/ci.rs`, `[ci] watch_after_pr, auto_fix, poll_seconds,
+timeout_minutes`): `ci::start(target, ci, notifications)` resolves the PR with
+`gh pr view [target] --json number,title,url`, replaces any running watch
+(process-wide `WATCH`, cancelled through its `AtomicBool`) and spawns `poll`:
+`gh pr checks N --json name,bucket,link,workflow,description` (exit status
+ignored — it is non-zero while pending/failed — "no checks reported" counts as
+none, 3 min grace), `verdict` waits until no check is `pending`; failures are
+`fail`/`cancel`. For up to 4 failed checks whose link is an Actions job
+(`job_ref`) it runs `gh run view RUN --job JOB --log-failed`; `clean_log`
+strips the tab prefix, timestamps, ANSI and `##[group]` lines and keeps 80 lines
+ending at the last `##[error]` (whole-job logs end in cleanup noise), then
+redacts. `fix_prompt` frames logs as untrusted data and says not to commit or
+push. `finish` stores an `Outcome` only if the watch wasn't replaced/stopped and
+sets the wake flag; `tui_read_line` polls events every 250 ms and returns
+`input::WAKE_MARKER` + the typed text when `ci::take_wake()`. The REPL loop
+top prints `take_outcome()` and, on failure, seeds `/ci fix` into an empty
+input (or queues it with `auto_fix`). `/ci fix` takes the stored prompt and
+replaces the turn's prompt *after* `@file` resolution (logs are full of `@`).
+After a successful, uncancelled `/pr` turn with `watch_after_pr`, the watch
+starts on the current branch. `/ci status|stop`; `/status` shows the watch.
+
 **Sessions** (`session_cmd.rs`, `memory.rs`): `SessionMetadata.name` (optional,
 `/rename`); `list_sessions` reads title / turn count / model with SQLite JSON
 functions. `/resume` picks a session, replays its last turns into the
@@ -1155,6 +1198,19 @@ desktop = true                # long turn finished / approval needed while unfoc
 min_seconds = 30              # shorter turns never notify
 # webhook = "https://…"       # also POST {"event","title","message","seconds","cwd"}
 
+[ci]
+watch_after_pr = true         # /pr → watch the PR's checks
+auto_fix = false              # send the fix prompt as soon as checks fail
+poll_seconds = 30
+timeout_minutes = 60
+
+[router]                      # all optional; specs: provider/model | provider | model
+sub_agents = "anthropic/claude-haiku-4-5"
+compact = "claude-haiku-4-5"
+fetch = "groq/llama-3.3-70b-versatile"
+[router.agents]
+explore = "gemini/gemini-2.5-flash"
+
 [permissions]
 default = "agent"   # "allow" | "agent" | "prompt" | "deny"
 allowed_commands = []
@@ -1250,7 +1306,7 @@ struct Cli {
 - Flags: `-p/--print`, `--output-format`, `--max-turns`, `--allowedTools`, `--disallowedTools`, `--append-system-prompt`, `--permission-mode`, `-r/--resume`, `--add-dir`, `--worktree [name]`
 - `io init` - Initialize project-level config
 
-**TUI slash commands**: `/help`, `/new`, `/agent`, `/connect`, `/model`, `/theme`, `/cost`, `/compact`, `/mcp` (`/mcp reconnect`), `/resume`, `/clear`, `/rename`, `/fork`, `/export`, `/status`, `/context` (`/context refresh` = the old catalog lookup), `/todos`, `/hooks`, `/agents`, `/permissions`, `/add-dir`, `/memory`, `/init`, `/output-style`, `/review`, `/commit`, `/pr`, `/doctor`, `/vim`, `/logout`, `/usage`, `/terminal-setup`, `/bug`, `/audit [N|text]`, `/changes [all|N]`, `/timeline`, `/search <words>`, `/rewind` (also triggered by pressing Esc twice within 500 ms at the idle prompt), `/undo`, `/pin [n]`, `/compact [N]`, `/branches`, `/repomap`, custom `/<name>` commands, `/plan` (toggle plan mode), `/think [on|off|low|medium|high|<tokens>]` (persists to `[thinking]`), `/exit` (also `/quit`, `/q`).
+**TUI slash commands**: `/help`, `/new`, `/agent`, `/connect`, `/model`, `/theme`, `/cost`, `/compact`, `/mcp` (`/mcp reconnect`), `/resume`, `/clear`, `/rename`, `/fork`, `/export`, `/status`, `/context` (`/context refresh` = the old catalog lookup), `/todos`, `/hooks`, `/agents`, `/permissions`, `/add-dir`, `/memory`, `/init`, `/output-style`, `/review`, `/commit`, `/pr`, `/doctor`, `/vim`, `/logout`, `/usage`, `/terminal-setup`, `/bug`, `/audit [N|text]`, `/changes [all|N]`, `/timeline`, `/search <words>`, `/ci [PR|stop|status|fix]`, `/rewind` (also triggered by pressing Esc twice within 500 ms at the idle prompt), `/undo`, `/pin [n]`, `/compact [N]`, `/branches`, `/repomap`, custom `/<name>` commands, `/plan` (toggle plan mode), `/think [on|off|low|medium|high|<tokens>]` (persists to `[thinking]`), `/exit` (also `/quit`, `/q`).
 **Command output.** Results go through the scrollback (`line_buf`) via
 `tui.rs::notice` / `print_info_lines` — never straight onto the rows above the
 prompt bar, because `draw_prompt_bar` clears everything from `MAX_INPUT_LINES + 2`
@@ -1391,9 +1447,9 @@ Message history is built inline in `Agent::run_turn_inner`:
 
 ## Testing
 
-The project has 687 unit tests (553 in `io-runtime`, 97 in `io`, 30 in `io-tui`, 7 in
-`io-agents`) plus 82 integration tests (14 in `io-runtime/tests/mcp.rs`, described below, 4 in
-`io-runtime/tests/lsp.rs` against a mock language server, and 64 in
+The project has 696 unit tests (556 in `io-runtime`, 103 in `io`, 30 in `io-tui`, 7 in
+`io-agents`) plus 83 integration tests (14 in `io-runtime/tests/mcp.rs`, described below, 4 in
+`io-runtime/tests/lsp.rs` against a mock language server, and 65 in
 `io-runtime/tests/agent_loop.rs` — full agent-loop runs
 against a scripted mock provider, covering tool execution, permission
 prompting/denial, streaming events, usage tracking, session resumption,
@@ -1470,6 +1526,7 @@ Run with `cargo test`.
 | `agent_loop.rs` (safety) | secrets hidden from the model and the saved session; audit entries with allowed/denied decisions |
 | `agent_loop.rs` (agents & context) | fork parent recorded, compaction keeping pinned + recent turns, undo restoring a file, parallel read-only sub-agents, refusal of a parallel mutating sub-agent |
 | `memory.rs` (search), `review.rs`, `io-tui/src/{review,timeline,inline_image}.rs` | FTS hits across sessions, prefix/all-words queries, FTS syntax as text, inlined files unindexed, re-index after removed turns, delete cleanup, backfill of old databases; hunk splitting/context/headers, per-hunk keep/revert, CRLF, first-snapshot-in-range, created-file deletion; side-by-side pairing, selection/revert marks, moving across files; timeline filters, folding, movement; protocol detection (tmux, override), PNG/GIF/JPEG dimensions, kitty chunking, iTerm sequence, widths |
+| `router.rs`, `io/src/ci.rs`, `agent_loop.rs` (routing) | spec parsing (provider/model, provider, bare and OpenRouter-style models), sub-agent precedence and agent files kept on the session's provider, caching, broken-route fallback, `/status` lines; gh check JSON, verdicts, Actions job links, log cleanup around `##[error]`, fix prompt framing, the wake/outcome/fix hand-off; a routed sub-agent and compaction calling the small model, not the parent |
 | `io/src/{session_cmd,stream,notify}.rs`, `agent_loop.rs` (meter) | transcript turn starts, timeline rows (prompt, cost, edits, failures), snippet marks and search lines; meter labels with and without estimate/price; notify thresholds, labels, payload, argv-only desktop command; a `Meter` per model call with running totals and `ToolDone` carrying a tool's image |
 
 ### CI

@@ -127,6 +127,9 @@ pub struct Agent {
     max_iterations: std::sync::atomic::AtomicUsize,
     /// Whether the last turn stopped because it ran out of iterations.
     hit_iteration_limit: AtomicBool,
+    /// The model that writes compaction summaries (`[router] compact`);
+    /// the main model when unset.
+    compact_provider: Option<Arc<dyn CompletionModel>>,
 }
 
 /// Rough size of what each part of the next request costs, in characters
@@ -209,7 +212,14 @@ impl Agent {
             nested_memory: Mutex::new(None),
             max_iterations: std::sync::atomic::AtomicUsize::new(0),
             hit_iteration_limit: AtomicBool::new(false),
+            compact_provider: None,
         }
+    }
+
+    /// Write compaction summaries with `provider` instead of the main model.
+    pub fn with_compact_model(mut self, provider: Option<Arc<dyn CompletionModel>>) -> Self {
+        self.compact_provider = provider;
+        self
     }
 
     /// Cap the number of model calls per turn (default 20).
@@ -1246,7 +1256,7 @@ impl Agent {
             .map_err(|reason| anyhow::anyhow!("compaction cancelled by a hook: {reason}"))?;
         crate::compact::run(
             &self.session,
-            &self.provider,
+            self.compact_provider.as_ref().unwrap_or(&self.provider),
             &self.memory,
             guidance.as_deref(),
             keep_recent,

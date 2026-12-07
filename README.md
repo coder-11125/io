@@ -47,6 +47,8 @@
 - **Search and timeline** — `/search` (and `io session search`) finds any prompt or reply across every session; `/timeline` lists this session turn by turn with tool calls, failures, edits and cost, and opens the transcript at a turn
 - **Live meter** — tokens and cost of the running turn in the status row, updating while the model streams
 - **Inline images** — images a tool returns (a `read` of a PNG, a `screenshot`) are drawn in the scrollback in kitty, Ghostty, iTerm2 and WezTerm
+- **Model routing** — `[router]` sends sub-agents, compaction summaries and `fetch` page questions (or any agent role) to a cheaper or faster model, from any configured provider
+- **CI watcher** — `/ci` (and automatically after `/pr`) watches the pull request's checks; when they fail, `/ci fix` hands the failing logs to the agent
 - **Notifications** — a desktop notification (or a webhook) when a long turn finishes or a tool call needs approval while you are in another window
 - **Prompt editing** — history (Up/Down, Ctrl+R), multi-line input, Vim mode, Ctrl+O transcript, Ctrl+B to background a command, messages queued while the model works
 - **Cost tracking** — Built-in API cost calculation with `/cost` command for supported providers
@@ -206,6 +208,7 @@ Launches an interactive session with a streaming agent loop. Commands:
 | `/changes [all \| N]` | Review the file changes of the last turn (N turns, the whole session) and revert hunks |
 | `/timeline` | This session turn by turn: tool calls, failures, edits, cost; Enter opens a turn |
 | `/search <words>` | Search every session's prompts and replies; pick a match to open it |
+| `/ci [PR \| stop \| status \| fix]` | Watch a pull request's CI checks; `/ci fix` has the agent fix the failures |
 | `/context` | Where the context window is going (`/context refresh` re-fetches model limits) |
 | `/todos` | The model's current task list |
 | `/hooks` | Configured hooks |
@@ -300,6 +303,26 @@ graphics protocol, PNG) and iTerm2 and WezTerm (inline images, any format) draw
 it in the scrollback, at most 60 columns wide; other terminals, and tmux or
 screen, show `[image png 800×600]`. `IO_INLINE_IMAGES=0` turns this off,
 `=kitty` or `=iterm` forces a protocol.
+
+**CI watcher.** `/ci` finds the current branch's pull request (or the one you
+name: `/ci 42`, a branch or a URL) with `gh pr view` and checks
+`gh pr checks` every `poll_seconds` in the background while you keep working.
+When every check has finished the prompt wakes up: on success it says so; on
+failure it lists the failed checks, fetches their logs (`gh run view
+--log-failed`, the part around the error, secrets redacted) and puts `/ci fix`
+in the empty input box — Enter sends the agent a prompt with the logs, framed
+as data, asking it to fix the failures locally (it won't commit or push unless
+you ask). With `auto_fix` that prompt goes straight away. After a `/pr` turn
+the watch starts on its own. `/ci status` and `/ci stop` do what they say; a
+desktop notification follows `[notifications]`. Needs the GitHub CLI, signed in.
+
+```toml
+[ci]
+watch_after_pr = true
+auto_fix = false
+poll_seconds = 30
+timeout_minutes = 60
+```
 
 **Notifications.** A turn that takes at least `min_seconds` and ends while the
 terminal is not focused (terminals report focus; one that doesn't counts as
@@ -422,6 +445,14 @@ audit_log = true        # every tool call in ~/.io/audit.jsonl (/audit)
 desktop = true          # notify when a long turn ends or a call needs approval while you're away
 min_seconds = 30        # shorter turns never notify
 # webhook = "https://…" # also POST a JSON description of the event
+
+[ci]
+watch_after_pr = true   # watch the pull request's checks after /pr
+auto_fix = false        # send the fix prompt as soon as checks fail
+poll_seconds = 30
+timeout_minutes = 60
+
+# [router] — see "Model routing" below.
 
 # Hooks and MCP servers are described in their own sections below.
 
@@ -591,7 +622,7 @@ prompt. Optional front matter:
 name: Reviewer
 description: Reviews diffs for bugs
 tools: read, glob, grep        # omit or `all` for a full agent
-model: claude-sonnet-4-6       # a suggestion, like the built-ins'
+model: claude-haiku-4-5        # runs on this model (on the session's provider)
 auto_allow_writes: true        # honoured in ~/.io/agents only
 ---
 You review code for correctness …
@@ -600,7 +631,10 @@ You review code for correctness …
 An agent with every tool is a *full* agent: Tab and `/agent` switch to it. One
 with a tool list is a *sub-agent* the model can delegate to with `spawn_agent`.
 A project agent replaces a user agent with the same id; neither can replace a
-built-in. Files are re-read before every prompt.
+built-in. Files are re-read before every prompt. A sub-agent's `model:` is
+always a model of the session's provider, so an agent file from a repository
+can't send your code to a different provider; `[router.agents]` in your own
+config can (see Model routing).
 
 `spawn_agent` also takes `tasks` — up to four `{agent_id, task}` pairs that run
 at the same time. Only sub-agents that can't change anything (no `write`,
@@ -639,6 +673,30 @@ map of the repository: each source file with the functions, types and classes
 it defines (Rust, Python, JavaScript/TypeScript, Go, Java/Kotlin/Scala, Ruby),
 within about 8,000 characters, files with the most symbols first and tests and
 vendored code last. `.gitignore` is honoured. `/repomap` shows it.
+
+### Model routing
+
+Jobs that don't need the main model can run on a cheaper or faster one. Each
+entry is `provider/model`, a provider id (its configured model), or a bare
+model name on the session's provider; keys come from the usual places.
+
+```toml
+[router]
+sub_agents = "anthropic/claude-haiku-4-5"   # every spawn_agent sub-agent
+compact = "claude-haiku-4-5"                # /compact and auto-compaction summaries
+fetch = "groq/llama-3.3-70b-versatile"      # fetch answering a prompt about a page
+
+[router.agents]
+explore = "gemini/gemini-2.5-flash"         # one sub-agent
+plan = "anthropic/claude-opus-4-1"          # a full agent (Tab, /agent)
+```
+
+A sub-agent uses `[router.agents]`, then its own file's `model:`, then
+`sub_agents`, then the main model. A `[router.agents]` entry for a full agent
+picks its model whenever you switch to it; `--model` still wins, while `/model`
+changes the default for the other agents (and says so). A route that can't be built falls back to the main
+model; `/status` lists every route and whether it works. Costs are counted at
+each route's own prices.
 
 ### OS sandbox
 
@@ -783,6 +841,7 @@ io/
 │       ├── session_cmd.rs       # /resume, /export, /branches + `session tree`, /undo, replay lines,
 │       │                        #   /timeline rows, /search hits and picker
 │       ├── notify.rs            # desktop / webhook notifications for long turns and approvals
+│       ├── ci.rs                # /ci: watch a PR's checks with gh, failure logs, fix prompt
 │       ├── info_cmd.rs          # /status /context /hooks /agents /todos /bug reports
 │       ├── doctor.rs            # `io doctor` / /doctor checks
 │       ├── git_prompts.rs       # /review /commit /pr prompts
@@ -822,6 +881,7 @@ io/
 │       ├── repomap.rs           # Repo map: symbols per source file, ranked, within a budget
 │       ├── rewind.rs            # /rewind — restore files to an earlier point in the chat
 │       ├── review.rs            # /changes: changed files from snapshots, hunks, partial revert
+│       ├── router.rs            # [router]: models for sub-agents, compaction, fetch, agent roles
 │       ├── hooks.rs             # Lifecycle hooks: shell commands around tool calls, prompts, sessions
 │       ├── settings.rs          # Layered settings.json (user/project/local/managed)
 │       ├── rules.rs             # allow/ask/deny rules: Bash(…), Read(…), Edit(…), WebFetch(domain:…)
@@ -972,7 +1032,7 @@ cargo build
 cargo run -- "your prompt"
 cargo run --
 
-# Run tests (687 unit tests + 82 integration tests; the MCP and LSP tests need `python3`)
+# Run tests (696 unit tests + 83 integration tests; the MCP and LSP tests need `python3`)
 cargo test
 
 # Add a new provider
